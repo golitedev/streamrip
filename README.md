@@ -30,14 +30,18 @@ The FLAC writer also embeds these fields when Qobuz supplies them:
 - `LABEL` and `BARCODE` (from `upc`, retaining leading zeros).
 - `ARTISTS` and `ALBUMARTISTS` as separate Vorbis values, while `ARTIST` and
   `ALBUMARTIST` contain display credits. Explicit main/featured roles determine
-  the display credit, including `feat.` where applicable. Producers, composers
+  the display credit, including `feat.` where applicable. When the release
+  display names an ensemble that includes its sole structured main artist and a
+  track names the same ensemble as its performer, `ALBUMARTIST` keeps the ensemble
+  name and `ALBUMARTISTS` keeps the structured credit. Producers, composers
   and other contributors are not promoted to performing artists. Qobuz's broad
   legacy `Main Artist` entries require corroboration from structured artist
   fields, because those entries can include studio staff. Explicit
   featured credits take precedence over a broad main-artist role, including
   across structured and free-text credits. Explicit featured names from both
   sources are retained.
-- Individual values for `COMPOSER`, `LYRICIST`, `WRITER`, `PRODUCER`, `ARRANGER`,
+- Individual values for `COMPOSER`, `LYRICIST`, `WRITER`, `PRODUCER`,
+  `EXECUTIVEPRODUCER`, `ARRANGER`,
   `CONDUCTOR`, `REMIXER`, `MIXER`, `ENGINEER`, `DIRECTOR` and `PERFORMER`, where
   contributor roles can be interpreted reliably. Instruments/vocal roles are included in
   `PERFORMER` values. Names are not split on commas; ambiguous free-text credits
@@ -48,7 +52,9 @@ The FLAC writer also embeds these fields when Qobuz supplies them:
   engineering credits use `ENGINEER`. Studio musicians, instruments and programming
   use `PERFORMER`. These credits do not add people to `ARTISTS` or `ALBUMARTISTS`.
   At a recognized name/role boundary, an unsupported role no longer discards the
-  same person's supported credits. Partly understood free-text artist credits
+  same person's supported credits. Producer credits with explicit company
+  affiliations keep the producer's name in the tag and log the full credit at
+  debug level. Partly understood free-text artist credits
   still require corroboration from structured artist names.
   Publishers, administrative roles and ambiguous comma-containing names are not
   forced into unrelated tags; unresolved credits/roles are logged at debug level.

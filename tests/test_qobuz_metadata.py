@@ -137,6 +137,16 @@ def test_versions(title, version, expected):
         ("Jane, Audio Restoration", {"engineer": ["Jane"]}),
         ("Jane, Turntables", {"performer": ["Jane (Turntables)"]}),
         (
+            "Kronos Quartet, String Quartet",
+            {"performer": ["Kronos Quartet (String Quartet)"]},
+        ),
+        (
+            "Robert Hurwitz, ExecutiveProducer",
+            {"executiveproducer": ["Robert Hurwitz"]},
+        ),
+        ("Mosty, Immersive Mix Engineer", {"mixer": ["Mosty"]}),
+        ("Beat k Million, Immersive Masterer", {"engineer": ["Beat k Million"]}),
+        (
             "Jane, Live Recording Engineer, Main Artist",
             {"engineer": ["Jane"]},
         ),
@@ -241,6 +251,37 @@ def test_shorter_anchor_does_not_truncate_name():
     }
 
 
+@pytest.mark.parametrize(
+    "credit, person",
+    [
+        ("Pete Rock for Mecca and The Soul Brother Productions, Inc.", "Pete Rock"),
+        ("The Large Professor for Paul Sea Productions, Inc.", "The Large Professor"),
+        ("Q-Tip for A Tribe Called Quest, Inc.", "Q-Tip"),
+    ],
+)
+def test_illmatic_producer_affiliations(credit, person):
+    raw = f"Nas, Main Artist\r - {credit}, Producer\r - P. Phillips, Composer, Lyricist"
+    assert contributor_credits(raw, artist_names=["Nas"]) == {
+        "main": ["Nas"],
+        "producer": [person],
+        "composer": ["P. Phillips"],
+        "lyricist": ["P. Phillips"],
+    }
+
+
+def test_affiliation_handling_requires_a_production_role():
+    assert contributor_credits("Jane for Example Company, Inc., MainArtist") == {}
+
+
+def test_line_break_delimits_a_credit_after_a_roleless_entry():
+    raw = "A.Z.\r - Anthony Cruz, Composer, Lyricist"
+    assert contributor_credits(raw) == {
+        "composer": ["Anthony Cruz"],
+        "lyricist": ["Anthony Cruz"],
+    }
+    assert contributor_credits(raw.replace("\r", "")) == {}
+
+
 def test_structured_featured_precedence():
     assert structured_artists(
         [
@@ -336,6 +377,56 @@ def test_album_primary_spelling_does_not_duplicate_featured_artist():
     album = AlbumMetadata.from_qobuz(resp)
     assert album.albumartist == "Beyoncé"
     assert album.albumartists == ["Beyoncé"]
+
+
+@pytest.fixture
+def bill_evans_release():
+    resp = copy.deepcopy(BASE)
+    artist = {"id": 34625, "name": "Bill Evans Trio"}
+    resp["album"].update(
+        title="Waltz for Debby",
+        artist=artist,
+        artists=[{"id": 27183, "name": "Bill Evans", "roles": ["main-artist"]}],
+        tracks={"items": [{"performer": artist}]},
+    )
+    resp["performer"] = artist
+    resp["performers"] = "Bill Evans Trio, MainArtist - Orrin Keepnews, Producer"
+    return resp
+
+
+def test_corroborated_group_is_the_album_display_credit(bill_evans_release, tmp_path):
+    meta = metadata(bill_evans_release)
+    assert meta.album.albumartist == "Bill Evans Trio"
+    assert meta.album.albumartists == ["Bill Evans"]
+    assert meta.album.format_folder_path("{albumartist}") == "Bill Evans Trio"
+
+    path = tmp_path / "test.flac"
+    shutil.copy("tests/silence.flac", path)
+    asyncio.run(tag_file(str(path), meta, None))
+    audio = FLAC(path)
+    assert audio["albumartist"] == ["Bill Evans Trio"]
+    assert audio["albumartists"] == ["Bill Evans"]
+
+
+def test_single_track_can_corroborate_the_group_credit(bill_evans_release):
+    del bill_evans_release["album"]["tracks"]
+    album = AlbumMetadata.from_track_resp(bill_evans_release, "qobuz")
+    assert album.albumartist == "Bill Evans Trio"
+    assert album.albumartists == ["Bill Evans"]
+
+
+def test_group_credit_requires_matching_track_performer(bill_evans_release):
+    resp = bill_evans_release["album"]
+    resp["tracks"]["items"][0]["performer"] = {"id": 42, "name": "Bill Evans Trio"}
+    assert AlbumMetadata.from_qobuz(resp).albumartist == "Bill Evans"
+
+
+def test_group_display_does_not_replace_multiple_main_artists(bill_evans_release):
+    resp = bill_evans_release["album"]
+    resp["artists"].append({"name": "Scott LaFaro", "roles": ["main-artist"]})
+    album = AlbumMetadata.from_qobuz(resp)
+    assert album.albumartist == "Bill Evans, Scott LaFaro"
+    assert album.albumartists == ["Bill Evans", "Scott LaFaro"]
 
 
 def test_cineroute_folder_placeholders():

@@ -8,6 +8,7 @@ from ..filepath_utils import clean_filename, clean_filepath
 from .covers import Covers
 from .qobuz import (
     artist_credit,
+    corroborates_group_credit,
     description_text,
     name_key,
     release_date,
@@ -94,7 +95,7 @@ class AlbumMetadata:
         return clean_filepath(formatter.format(**info))
 
     @classmethod
-    def from_qobuz(cls, resp: dict) -> AlbumMetadata:
+    def from_qobuz(cls, resp: dict, *, track: dict | None = None) -> AlbumMetadata:
         album = with_version(
             text(resp.get("title")) or "Unknown Album", resp.get("version")
         )
@@ -116,15 +117,24 @@ class AlbumMetadata:
         _copyright = resp.get("copyright", "")
 
         main, featured = structured_artists(resp.get("artists"))
+        primary = text(safe_get(resp, "artist", "name"))
         if not main:
-            primary = text(safe_get(resp, "artist", "name"))
             main = (
                 [primary]
                 if primary and name_key(primary) not in {name_key(n) for n in featured}
                 else []
             )
         albumartists = unique_names([*main, *featured])
-        albumartist = artist_credit(main, featured) or "Unknown Artist"
+        tracks = safe_get(resp, "tracks", "items", default=[]) or []
+        display_main = main
+        if (
+            len(main) == 1
+            and primary
+            and name_key(primary) not in {name_key(name) for name in featured}
+            and corroborates_group_credit(resp["artist"], main[0], [*tracks, track])
+        ):
+            display_main = [primary]
+        albumartist = artist_credit(display_main, featured) or "Unknown Artist"
 
         albumcomposer = text(safe_get(resp, "composer", "name"))
         _label = resp.get("label")
@@ -135,10 +145,7 @@ class AlbumMetadata:
         disctotal = max(
             [
                 resp.get("media_count") or 1,
-                *[
-                    track.get("media_number") or 1
-                    for track in safe_get(resp, "tracks", "items", default=[]) or []
-                ],
+                *[track.get("media_number") or 1 for track in tracks],
             ]
         )
         explicit = resp.get("parental_warning") is True
@@ -533,7 +540,7 @@ class AlbumMetadata:
     @classmethod
     def from_track_resp(cls, resp: dict, source: str) -> AlbumMetadata | None:
         if source == "qobuz":
-            return cls.from_qobuz(resp["album"])
+            return cls.from_qobuz(resp["album"], track=resp)
         if source == "tidal":
             return cls.from_tidal_playlist_track_resp(resp)
         if source == "soundcloud":

@@ -10,6 +10,16 @@ from html.parser import HTMLParser
 
 logger = logging.getLogger("streamrip")
 
+_GROUP_NAME = re.compile(
+    r"\b(?:band|choir|collective|combo|duo|ensemble|octet|orchestra|quartet|"
+    r"quintet|septet|sextet|trio)\b"
+)
+_CREDIT_SEPARATOR = re.compile(r"((?:\r\n?|\n)[ \t]*-[ \t]+| - )")
+_PRODUCER_AFFILIATION = re.compile(
+    r"(?P<person>[^,]+?)\s+for\s+.+,\s*(?:inc|corp|ltd|llc)\.?",
+    re.IGNORECASE,
+)
+
 ROLE_TAGS = {
     "mainartist": ("main",),
     "featuredartist": ("featured",),
@@ -19,6 +29,8 @@ ROLE_TAGS = {
     "writer": ("writer",),
     "producer": ("producer",),
     "coproducer": ("producer",),
+    "executiveproducer": ("executiveproducer",),
+    "musicproducer": ("producer",),
     "arranger": ("arranger",),
     "conductor": ("conductor",),
     "remixer": ("remixer",),
@@ -61,6 +73,7 @@ ROLE_TAGS = {
     "audiorecordingengineer": ("engineer",),
     "masteringengineer": ("engineer",),
     "masterer": ("engineer",),
+    "immersivemasterer": ("engineer",),
     "remasteringengineer": ("engineer",),
     "assistantengineer": ("engineer",),
     "assistantrecordingengineer": ("engineer",),
@@ -83,6 +96,7 @@ ROLE_TAGS = {
     "digitaleditingengineer": ("engineer",),
     "vocaleditingengineer": ("engineer",),
     "mixengineer": ("mixer",),
+    "immersivemixengineer": ("mixer",),
     "comixingengineer": ("mixer",),
     "additionalmixingengineer": ("mixer",),
     "assistantmixingengineer": ("engineer",),
@@ -108,11 +122,16 @@ PERFORMER_ROLES = {
     "backgroundvocalist",
     "backingvocals",
     "guitar",
+    "guitarra",
     "acousticguitar",
     "electricguitar",
+    "slideguitar",
+    "stringguitar",  # Qobuz's "12 String Guitar", after role_key.
     "bass",
     "bassguitar",
     "doublebass",
+    "bassviolin",
+    "synthbass",
     "drums",
     "electronicdrums",
     "percussion",
@@ -122,6 +141,8 @@ PERFORMER_ROLES = {
     "piano",
     "electronics",
     "synthesizer",
+    "moog",
+    "theremin",
     "saxophone",
     "trumpet",
     "trombone",
@@ -138,6 +159,7 @@ PERFORMER_ROLES = {
     "organ",
     "orchestra",
     "ensemble",
+    "stringquartet",
     "choir",
     "soloist",
     "featuredvocals",
@@ -162,6 +184,7 @@ PERFORMER_ROLES = {
     "musician",
     "allinstruments",
     "rap",
+    "mainmc",
     "banjo",
     "sitar",
     "harpsichord",
@@ -230,6 +253,9 @@ PERFORMER_ROLES = {
     "triangle",
     "timpani",
     "marimba",
+    "marimbaphonepercussion",
+    "vibraphone",
+    "cajavallenata",
     "maracas",
     "shaker",
     "shekere",
@@ -253,7 +279,6 @@ KNOWN_ROLES = (
     | {
         "musicpublisher",
         "publisher",
-        "executiveproducer",
         "studiopersonnel",
         "production",
         "other",
@@ -276,6 +301,8 @@ KNOWN_ROLES = (
         "assistant",
         "samples",
         "contributor",
+        "orchestracontractor",
+        "orchestralcontractor",
     }
 )
 
@@ -407,6 +434,29 @@ def structured_artists(entries) -> tuple[list[str], list[str]]:
     )
 
 
+def corroborates_group_credit(artist: dict, member: str, tracks: list) -> bool:
+    """Check that the album names an ensemble and a track credits that ensemble."""
+    primary = name_key(artist["name"])
+    member = re.escape(name_key(member))
+    remainder = re.sub(rf"(?<!\w){member}(?!\w)", " ", primary, count=1)
+    if remainder == primary or not _GROUP_NAME.search(remainder):
+        return False
+
+    artist_id = artist.get("id")
+    for track in tracks:
+        performer = track.get("performer") if isinstance(track, dict) else None
+        if not isinstance(performer, dict) or not (name := text(performer.get("name"))):
+            continue
+        performer_id = performer.get("id")
+        if name_key(name) == primary and (
+            artist_id is None
+            or performer_id is None
+            or str(artist_id) == str(performer_id)
+        ):
+            return True
+    return False
+
+
 def contributor_credits(
     raw, known_names=(), *, artist_names=()
 ) -> dict[str, list[str]]:
@@ -430,7 +480,8 @@ def contributor_credits(
             )
             replacements[marker] = name
     dangling_name = False
-    for segment in protected.split(" - "):
+    segments = _CREDIT_SEPARATOR.split(protected)
+    for separator, segment in zip(["", *segments[1::2]], segments[::2]):
         for marker, name in replacements.items():
             segment = segment.replace(marker, name)
         segment = segment.strip()
@@ -454,7 +505,7 @@ def contributor_credits(
             dangling_name = bool(segment)
             logger.debug("Unparsed Qobuz contributor credit: %s", segment)
             continue
-        if dangling_name and not anchored:
+        if dangling_name and separator == " - " and not anchored:
             dangling_name = False
             logger.debug("Unparsed Qobuz contributor credit: %s", segment)
             continue
@@ -467,10 +518,20 @@ def contributor_credits(
                 (i for i in range(1, len(parts)) if role_key(parts[i]) in KNOWN_ROLES),
                 None,
             )
-            if boundary != 1:
+            if boundary is None:
                 logger.debug("Unparsed Qobuz contributor credit: %s", segment)
                 continue
-            name, roles = parts[0], parts[1:]
+            name, roles = ", ".join(parts[:boundary]), parts[boundary:]
+            if boundary > 1:
+                affiliation = _PRODUCER_AFFILIATION.fullmatch(name)
+                if not affiliation or not {
+                    "producer",
+                    "executiveproducer",
+                }.intersection(ROLE_TAGS.get(role_key(roles[0]), ())):
+                    logger.debug("Unparsed Qobuz contributor credit: %s", segment)
+                    continue
+                logger.debug("Qobuz producer credit with affiliation: %s", segment)
+                name = affiliation["person"].strip()
             name = next(
                 (known for known in anchors if name_key(name) == name_key(known)),
                 name,
