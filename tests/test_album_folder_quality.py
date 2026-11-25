@@ -7,10 +7,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from aiohttp import web
 
 from streamrip.config import Config
 from streamrip.media.album import PendingAlbum
 from streamrip.media.artwork import remove_artwork_tempdirs
+from streamrip.media.booklet import download_booklets
 
 
 @pytest.fixture
@@ -105,3 +107,56 @@ def test_leaves_unfinished_or_conflicting_downloads_in_place(
         assert list(target.iterdir()) == [target / "keep"]
     else:
         assert not target.exists()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_qobuz_booklets_follow_the_final_album_folder(album, make_flac, enabled):
+    album.tracks = tracks(album, make_flac, [(24, 96000)])
+    requests = []
+    pdf = b"%PDF-1.4\n%%EOF\n"
+
+    async def serve_booklet(request):
+        assert "X-User-Auth-Token" not in request.headers
+        assert "X-App-Id" not in request.headers
+        name = request.match_info["name"]
+        requests.append(name)
+        return web.Response(body=pdf if name != "bad" else b"not a PDF")
+
+    app = web.Application()
+    app.router.add_get("/{name}", serve_booklet)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        host, port = runner.addresses[0]
+        base = f"http://{host}:{port}"
+        album.meta.info.booklets = [
+            {"file_format_id": 21, "url": f"{base}/first"},
+            {"original_url": f"{base}/second.pdf?token=example"},
+            {"url": f"{base}/second.pdf?token=example"},
+            {"file_format_id": 21, "url": f"{base}/bad"},
+            {"url": f"{base}/image.jpg"},
+        ]
+        album.config.session.qobuz.download_booklets = enabled
+        await album.rip()
+        folder = Path(album.folder)
+        assert folder.parent.name == "24B-96kHz"
+        if not enabled:
+            assert not requests
+            assert not list(folder.glob("*.pdf"))
+            return
+
+        assert requests == ["first", "second.pdf", "bad"]
+        assert (folder / "booklet.pdf").read_bytes() == pdf
+        assert (folder / "booklet-2.pdf").read_bytes() == pdf
+        assert not (folder / "booklet-3.pdf").exists()
+        assert not list(folder.glob(".streamrip-booklet-*"))
+
+        (folder / "booklet.pdf").write_bytes(b"existing")
+        requests.clear()
+        await download_booklets(album.folder, album.meta.info.booklets, True)
+        assert requests == ["bad"]
+        assert (folder / "booklet.pdf").read_bytes() == b"existing"
+    finally:
+        await runner.cleanup()

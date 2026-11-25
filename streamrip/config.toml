@@ -24,7 +24,7 @@ verify_ssl = true
 [qobuz]
 # 1: 320kbps MP3, 2: 16/44.1, 3: 24/<=96, 4: 24/>=96
 quality = 3
-# This will download booklet pdfs that are included with some albums
+# Save any PDF booklets Qobuz supplies in the album folder
 download_booklets = true
 # Decode and validate FLAC downloads before tagging/conversion. Fill missing MD5s
 # without re-encoding. Requires the 'flac' command-line tool; errors fail the track.

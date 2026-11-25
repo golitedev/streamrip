@@ -16,6 +16,7 @@ from ..filepath_utils import clean_filepath
 from ..metadata import AlbumMetadata
 from ..metadata.util import get_album_track_ids
 from .artwork import download_artwork, relocate_artwork_tempdir
+from .booklet import download_booklets
 from .media import Media, Pending
 from .track import PendingTrack
 
@@ -77,6 +78,11 @@ class Album(Media):
             and len(set(self.downloaded_paths)) == len(self.tracks)
         ):
             await asyncio.to_thread(self._finalize_folder)
+        booklets = self.meta.info.booklets
+        if booklets and self.config.session.qobuz.download_booklets:
+            await download_booklets(
+                self.folder, booklets, self.config.session.downloads.verify_ssl
+            )
 
     def _finalize_folder(self):
         root = self.folder_root

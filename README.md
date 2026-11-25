@@ -87,6 +87,10 @@ prevents writing a field; it does not delete pre-existing tags from an input fil
 Field names follow the [MusicBrainz Picard Vorbis mappings](https://picard-docs.musicbrainz.org/en/latest/appendices/tag_mapping.html),
 apart from the explicitly named Qobuz custom IDs and the iTunes advisory convention.
 
+With `download_booklets = true` under `[qobuz]`, PDF booklets are saved in the
+album folder as `booklet.pdf`, `booklet-2.pdf`, and so on. Existing booklets are
+kept, and booklet download errors are logged without failing the album's audio.
+
 ## Qobuz lyrics
 
 Qobuz lyrics are optional and disabled by default. Configure them under `[qobuz]`

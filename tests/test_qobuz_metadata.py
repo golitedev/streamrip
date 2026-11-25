@@ -2,6 +2,7 @@ import asyncio
 import copy
 import json
 import shutil
+from pathlib import Path
 
 import pytest
 from mutagen.flac import FLAC
@@ -309,6 +310,25 @@ def test_known_name_preserves_supported_credit_with_unknown_role():
     ) == {"producer": ["Smith, Jane"]}
 
 
+def test_electronic_instruments_retain_the_rest_of_each_credit():
+    raw = (
+        "Florian Schneider, Electronics, MixingEngineer, Producer, Writer - "
+        "Karl Bartos, Electronic Drums, Writer - "
+        "Ralf Hutter, Orchestron Keyboards, Engineer, Producer, Writer"
+    )
+    assert contributor_credits(raw) == {
+        "performer": [
+            "Florian Schneider (Electronics)",
+            "Karl Bartos (Electronic Drums)",
+            "Ralf Hutter (Orchestron Keyboards)",
+        ],
+        "mixer": ["Florian Schneider"],
+        "engineer": ["Ralf Hutter"],
+        "producer": ["Florian Schneider", "Ralf Hutter"],
+        "writer": ["Florian Schneider", "Karl Bartos", "Ralf Hutter"],
+    }
+
+
 def test_album_primary_spelling_does_not_duplicate_featured_artist():
     resp = copy.deepcopy(BASE["album"])
     resp["artist"] = {"name": "Beyonce"}
@@ -319,11 +339,9 @@ def test_album_primary_spelling_does_not_duplicate_featured_artist():
 
 
 def test_cineroute_folder_placeholders():
-    import json
-    from pathlib import Path
-    from streamrip.metadata.album import AlbumMetadata
-
     resp = json.loads((Path(__file__).parent / "qobuz_album_resp.json").read_text())
     album = AlbumMetadata.from_qobuz(resp)
-    assert album.format_folder_path("{album} [{format}]") == album.format_folder_path("{title} [{container}]")
+    assert album.format_folder_path("{album} [{format}]") == album.format_folder_path(
+        "{title} [{container}]"
+    )
     assert album.format_folder_path("{id}") == album.info.id
