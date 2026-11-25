@@ -161,8 +161,8 @@ being marked downloaded. Missing STREAMINFO MD5 checksums are calculated from
 the decoded PCM and written into the existing 16-byte field. Audio frames are
 not re-encoded. Nonzero checksums are verified and never overwritten. Decoding
 errors, length mismatches, and durations more than three seconds away from the
-supplied catalog duration fail the track. A failed attempt is retried once;
-failed files are removed and are not recorded as downloaded.
+supplied catalog duration fail the attempt. A track is recorded as downloaded
+after transfer, validation, and tagging succeed.
 
 Install the `flac` command-line tool separately (for example, `apt install flac`
 on Ubuntu). In the `[qobuz]` config section, `verify_flac = true` enables this
@@ -173,6 +173,28 @@ unaffected by this Qobuz-specific validation setting.
 
 Validation is cancellable and reports decoder errors. The checksum records the
 audio received; it is not a checksum obtained from Qobuz's original master.
+
+## Qobuz quality fallback
+
+Streamrip retries a failed Qobuz transfer or FLAC validation at the requested
+quality with a fresh download URL. To allow other lossless qualities after
+that retry fails, set `quality_fallback` under `[qobuz]`:
+
+```toml
+[qobuz]
+quality = 3
+quality_fallback = "lower"
+```
+
+- `"disabled"` is the default and keeps both attempts at the requested quality.
+- `"lower"` tries each lower FLAC quality in order, down to quality 2.
+- `"higher"` tries each higher FLAC quality in order, up to quality 4. It can
+  exceed the quality selected in the config or with `--quality`.
+
+Each alternate quality gets one attempt. MP3 downloads retry at the requested
+quality. A fallback keeps the same Qobuz track and logs the requested and
+successful quality settings. Streamrip verifies the fallback FLAC when
+`verify_flac` is enabled.
 
 ## Installation
 

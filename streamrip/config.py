@@ -40,6 +40,7 @@ class QobuzConfig:
     # Validate downloaded FLAC audio and fill a missing STREAMINFO MD5.
     verify_flac: bool = True
     flac_validation_timeout: int = 1800
+    quality_fallback: str = "disabled"
     download_lyrics: bool = False
     lyrics_mode: str = "sidecar"
     lyrics_synced: bool = True
@@ -47,6 +48,14 @@ class QobuzConfig:
     lyrics_overwrite: bool = False
 
     def __post_init__(self):
+        if not isinstance(self.quality_fallback, str) or self.quality_fallback not in {
+            "disabled",
+            "lower",
+            "higher",
+        }:
+            raise ValueError(
+                "qobuz.quality_fallback must be disabled, lower, or higher"
+            )
         if not isinstance(self.lyrics_mode, str) or self.lyrics_mode not in {
             "sidecar",
             "embedded",

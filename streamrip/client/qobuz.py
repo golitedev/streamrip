@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import base64
 import hashlib
@@ -20,7 +22,7 @@ from ..exceptions import (
 )
 from ..lyrics import Lyrics, parse_qobuz_lyrics
 from .client import Client
-from .downloadable import BasicDownloadable, Downloadable
+from .downloadable import BasicDownloadable
 
 logger = logging.getLogger("streamrip")
 
@@ -140,6 +142,17 @@ class QobuzSpoofer:
         if self.session is not None:
             await self.session.close()
         self.session = None
+
+
+class QobuzDownloadable(BasicDownloadable):
+    def __init__(self, client: QobuzClient, item: str, quality: int, url: str):
+        super().__init__(client.session, url, "flac" if quality > 1 else "mp3", "qobuz")
+        self.client = client
+        self.item = item
+        self.quality = quality
+
+    async def refresh(self, quality: int) -> QobuzDownloadable:
+        return await self.client.get_downloadable(self.item, quality)
 
 
 class QobuzClient(Client):
@@ -320,25 +333,25 @@ class QobuzClient(Client):
         epoint = "playlist/getUserPlaylists"
         return await self._paginate(epoint, {}, limit=limit)
 
-    async def get_downloadable(self, item: str, quality: int) -> Downloadable:
+    async def get_downloadable(self, item: str, quality: int) -> QobuzDownloadable:
         assert self.secret is not None and self.logged_in and 1 <= quality <= 4
         status, resp_json = await self._request_file_url(item, quality, self.secret)
-        assert status == 200
+        if status in {401, 403}:
+            raise AuthenticationError(f"Qobuz file URL request returned HTTP {status}")
+        if status != 200:
+            raise RuntimeError(f"Qobuz file URL request returned HTTP {status}")
         stream_url = resp_json.get("url")
 
         if stream_url is None:
-            restrictions = resp_json["restrictions"]
+            restrictions = resp_json.get("restrictions")
             if restrictions:
                 # Turn CamelCase code into a readable sentence
-                words = re.findall(r"([A-Z][a-z]+)", restrictions[0]["code"])
-                raise NonStreamableError(
-                    words[0] + " " + " ".join(map(str.lower, words[1:])) + ".",
-                )
+                words = re.findall(r"([A-Z][a-z]+)", restrictions[0].get("code", ""))
+                if words:
+                    raise NonStreamableError(" ".join(words).capitalize() + ".")
             raise NonStreamableError
 
-        return BasicDownloadable(
-            self.session, stream_url, "flac" if quality > 1 else "mp3", source="qobuz"
-        )
+        return QobuzDownloadable(self, item, quality, stream_url)
 
     async def _paginate(
         self,
@@ -428,9 +441,7 @@ class QobuzClient(Client):
         quality = self.get_quality(quality)
         unix_ts = time.time()
         r_sig = f"trackgetFileUrlformat_id{quality}intentstreamtrack_id{track_id}{unix_ts}{secret}"
-        logger.debug("Raw request signature: %s", r_sig)
         r_sig_hashed = hashlib.md5(r_sig.encode("utf-8")).hexdigest()
-        logger.debug("Hashed request signature: %s", r_sig_hashed)
         params = {
             "request_ts": unix_ts,
             "request_sig": r_sig_hashed,
@@ -487,7 +498,7 @@ class QobuzClient(Client):
         returns: status code, json parsed response
         """
         url = f"{QOBUZ_BASE_URL}/{epoint}"
-        logger.debug("api_request: endpoint=%s, params=%s", epoint, params)
+        logger.debug("Qobuz API request: %s", epoint)
         async with self.rate_limiter:
             async with self.session.get(url, params=params) as response:
                 return response.status, await response.json()

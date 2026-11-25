@@ -4,12 +4,15 @@ import json
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
+import aiohttp
 import pytest
 from mutagen.flac import FLAC
 
+from streamrip.client.qobuz import QobuzClient, QobuzDownloadable
 from streamrip.config import Config, ConfigData
+from streamrip.db import Database, Downloads, Failed
 from streamrip.integrity import FlacIntegrityError
 from streamrip.media import track as track_module
 from streamrip.media.track import Track
@@ -125,6 +128,163 @@ def test_old_config_gets_validation_defaults_without_migration():
     old = ConfigData.from_toml(open("tests/test_config.toml").read())
     assert old.qobuz.verify_flac is True
     assert old.qobuz.flac_validation_timeout == 1800
+    assert old.qobuz.quality_fallback == "disabled"
+
+
+def test_invalid_quality_fallback_is_rejected():
+    config = Config.defaults().file
+    config.toml["qobuz"]["quality_fallback"] = "auto"
+    with pytest.raises(ValueError, match="quality_fallback"):
+        ConfigData.from_toml(config.toml.as_string())
+
+
+@pytest.fixture
+def qobuz_client(track):
+    client = QobuzClient(track.config)
+    client.logged_in = True
+    client.secret = "test-secret"
+    client.session = None
+    count = 0
+
+    async def file_url(item, quality, secret):
+        nonlocal count
+        count += 1
+        return 200, {"url": f"https://example.test/{quality}/{count}"}
+
+    client._request_file_url = AsyncMock(side_effect=file_url)
+    return client
+
+
+@pytest.mark.parametrize(
+    "mode,requested,attempts,successful",
+    [
+        ("disabled", 3, [3, 3], False),
+        ("lower", 3, [3, 3, 2], True),
+        ("higher", 2, [2, 2, 3, 4], True),
+        ("lower", 2, [2, 2], False),
+        ("higher", 4, [4, 4], False),
+        ("higher", 1, [1, 1], False),
+    ],
+)
+async def test_qobuz_quality_fallback_after_a_truncated_transfer(
+    track, qobuz_client, monkeypatch, mode, requested, attempts, successful
+):
+    track.config.session.qobuz.quality_fallback = mode
+    item = track.meta.info.id
+    copy_audio = track.downloadable.download.side_effect
+    track.downloadable = await qobuz_client.get_downloadable(item, requested)
+    urls = []
+
+    async def transfer(downloadable, path, callback):
+        urls.append(downloadable.url)
+        if successful and downloadable.quality == attempts[-1]:
+            await copy_audio(path, callback)
+        else:
+            await asyncio.to_thread(Path(path).write_bytes, b"truncated")
+            raise aiohttp.ClientPayloadError("incomplete response")
+
+    monkeypatch.setattr(QobuzDownloadable, "_download", transfer)
+    if successful:
+        await track.rip()
+        assert FLAC(track.download_path).info.md5_signature
+        assert track.downloadable.quality == attempts[-1]
+        track.db.set_failed.assert_not_called()
+        track.db.clear_failed.assert_called_once_with("qobuz", "track", item)
+    else:
+        await track.preprocess()
+        target = Path(track.download_path)
+        await asyncio.to_thread(target.write_bytes, b"existing file")
+        with pytest.raises(aiohttp.ClientPayloadError):
+            await track.download()
+        assert await asyncio.to_thread(target.read_bytes) == b"existing file"
+        track.db.set_failed.assert_called_once_with("qobuz", "track", item)
+        track.db.set_downloaded.assert_not_called()
+    assert qobuz_client._request_file_url.await_args_list == [
+        call(item, quality, "test-secret") for quality in attempts
+    ]
+    assert len(set(urls)) == len(attempts)
+    assert not list(Path(track.folder).glob(".streamrip-track-*"))
+
+
+async def test_qobuz_refreshes_at_requested_quality_and_clears_failure(
+    track, qobuz_client, monkeypatch, tmp_path
+):
+    track.config.session.qobuz.quality_fallback = "lower"
+    track.db = Database(
+        Downloads(str(tmp_path / "downloads.db")),
+        Failed(str(tmp_path / "failed.db")),
+    )
+    item = track.meta.info.id
+    track.db.set_failed("qobuz", "track", item)
+    track.db.set_failed("qobuz", "track", "unrelated")
+    copy_audio = track.downloadable.download.side_effect
+    track.downloadable = await qobuz_client.get_downloadable(item, 3)
+    attempts = 0
+
+    async def transfer(downloadable, path, callback):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            await asyncio.to_thread(Path(path).write_bytes, b"invalid FLAC")
+        else:
+            await copy_audio(path, callback)
+
+    monkeypatch.setattr(QobuzDownloadable, "_download", transfer)
+    await track.rip()
+    assert qobuz_client._request_file_url.await_args_list == [
+        call(item, 3, "test-secret"),
+        call(item, 3, "test-secret"),
+    ]
+    assert track.db.downloaded(item)
+    assert track.db.get_failed_downloads() == [("qobuz", "track", "unrelated")]
+
+
+async def test_qobuz_skips_an_unavailable_alternate_rendition(
+    track, qobuz_client, monkeypatch
+):
+    track.config.session.qobuz.quality_fallback = "lower"
+    qobuz_client._request_file_url.side_effect = [
+        (200, {"url": "https://example.test/4/first"}),
+        (200, {"url": "https://example.test/4/second"}),
+        (200, {"restrictions": []}),
+        (200, {"url": "https://example.test/2"}),
+    ]
+    copy_audio = track.downloadable.download.side_effect
+    track.downloadable = await qobuz_client.get_downloadable(track.meta.info.id, 4)
+
+    async def transfer(downloadable, path, callback):
+        if downloadable.quality == 4:
+            raise aiohttp.ClientPayloadError("incomplete response")
+        await copy_audio(path, callback)
+
+    monkeypatch.setattr(QobuzDownloadable, "_download", transfer)
+    await track.rip()
+    assert track.downloadable.quality == 2
+    assert [c.args[1] for c in qobuz_client._request_file_url.await_args_list] == [
+        4,
+        4,
+        3,
+        2,
+    ]
+
+
+@pytest.mark.parametrize("http_status", [None, 403])
+async def test_qobuz_does_not_change_quality_for_disk_or_authentication_errors(
+    track, qobuz_client, monkeypatch, http_status
+):
+    track.config.session.qobuz.quality_fallback = "lower"
+    track.downloadable = await qobuz_client.get_downloadable(track.meta.info.id, 3)
+    error = (
+        OSError("disk full")
+        if http_status is None
+        else aiohttp.ClientResponseError(None, (), status=http_status)
+    )
+    monkeypatch.setattr(QobuzDownloadable, "_download", AsyncMock(side_effect=error))
+    with pytest.raises(OSError if http_status is None else RuntimeError):
+        await track.rip()
+    assert [c.args[1] for c in qobuz_client._request_file_url.await_args_list] == (
+        [3] if http_status is None else [3, 3]
+    )
 
 
 async def test_invalid_first_download_can_retry_successfully(track):

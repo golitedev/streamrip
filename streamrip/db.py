@@ -24,7 +24,7 @@ class DatabaseInterface(ABC):
         pass
 
     @abstractmethod
-    def remove(self, kvs):
+    def remove(self, **items):
         pass
 
     @abstractmethod
@@ -44,7 +44,7 @@ class Dummy(DatabaseInterface):
     def add(self, *_):
         pass
 
-    def remove(self, *_):
+    def remove(self, **_):
         pass
 
     def all(self):
@@ -132,12 +132,8 @@ class DatabaseBase(DatabaseInterface):
                 logger.debug(e)
 
     def remove(self, **items):
-        """Remove items from a table.
-
-        Warning: NOT TESTED!
-
-        :param items:
-        """
+        """Remove rows matching the supplied columns."""
+        assert items and items.keys() <= self.structure.keys()
         conditions = " AND ".join(f"{key}=?" for key in items.keys())
         command = f"DELETE FROM {self.name} WHERE {conditions}"
 
@@ -194,3 +190,6 @@ class Database:
 
     def set_failed(self, source: str, media_type: str, id: str):
         self.failed.add((source, media_type, id))
+
+    def clear_failed(self, source: str, media_type: str, id: str):
+        self.failed.remove(source=source, media_type=media_type, id=id)
