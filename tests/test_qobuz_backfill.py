@@ -1,5 +1,7 @@
+import asyncio
 import json
 import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -7,6 +9,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from click.testing import CliRunner
 from mutagen.flac import FLAC, Picture
+from mutagen.id3 import COMM, TXXX
+from mutagen.mp3 import MP3
 
 from streamrip.metadata import backfill
 from streamrip.rip.cli import rip
@@ -105,3 +109,35 @@ async def test_backfill_rolls_back_published_files_and_rejects_incomplete_releas
         backfill.apply_backfill(folder, files, changes)
     assert [path.read_bytes() for path in paths] == before
     assert not list(folder.glob(".streamrip-backfill-*"))
+
+
+async def test_mixed_album_backfill_keeps_mp3_audio_and_unrelated_frames(release):
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg is required for the MP3 fixture")
+    folder, paths, client = release
+    mp3 = paths[1].with_suffix(".mp3")
+    await asyncio.to_thread(
+        subprocess.run,
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", paths[1], mp3],
+        check=True,
+    )
+    paths[1].unlink()
+    audio = MP3(mp3)
+    if audio.tags is None:
+        audio.add_tags()
+    audio.tags.add(TXXX(encoding=3, desc="QOBUZ_ALBUM_ID", text=["0603497941032"]))
+    audio.tags.add(TXXX(encoding=3, desc="QOBUZ_TRACK_ID", text=["102"]))
+    audio.tags.add(COMM(encoding=3, lang="eng", desc="extra", text=["keep this"]))
+    audio.save()
+    before = backfill._audio_digest(mp3, MP3(mp3))
+    album_id, files = backfill.read_backfill_folder(folder)
+    plan = await backfill.plan_backfill(client, album_id, files)
+    backfill.apply_backfill(folder, files, plan)
+    after = MP3(mp3)
+    assert backfill._audio_digest(mp3, after) == before
+    assert after.tags["COMM:extra:eng"].text == ["keep this"]
+    assert str(after.tags["TDRL"]) == "1977-02-04"
+    assert str(after.tags["TXXX:QOBUZ_GROUP_ID"]) == f"qobuz:album:{album_id}"
+    assert not await backfill.plan_backfill(
+        client, *backfill.read_backfill_folder(folder)
+    )

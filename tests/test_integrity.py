@@ -1,4 +1,6 @@
 import asyncio
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -6,6 +8,36 @@ import pytest
 
 from streamrip import integrity
 from streamrip.integrity import FlacIntegrityError, validate_flac
+
+
+async def test_mp3_validation_counts_pcm_instead_of_trusting_xing(tmp_path):
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg is required for the MP3 fixture")
+    path = tmp_path / "truncated.mp3"
+    await asyncio.to_thread(
+        subprocess.run,
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=12",
+            "-c:a",
+            "libmp3lame",
+            "-q:a",
+            "2",
+            path,
+        ],
+        check=True,
+    )
+    await integrity.validate_mp3(path, 12, 10)
+    original = path.read_bytes()
+    path.write_bytes(original[: len(original) // 2])
+    with pytest.raises(integrity.Mp3IntegrityError, match="Decoded MP3 duration"):
+        await integrity.validate_mp3(path, 12, 10)
 
 
 @pytest.mark.parametrize("bits,channels", [(16, 1), (16, 2), (24, 2)])

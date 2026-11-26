@@ -1,4 +1,4 @@
-"""Validate FLAC audio and fill missing PCM checksums without re-encoding."""
+"""Validate audio by decoding without re-encoding it."""
 
 import asyncio
 import hashlib
@@ -8,10 +8,20 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mutagen.flac import FLAC
+from mutagen.mp3 import MP3
 
 
 class FlacIntegrityError(ValueError):
     """A FLAC cannot be validated safely."""
+
+
+class Mp3IntegrityError(ValueError):
+    """The MP3 fallback did not decode to the expected audio."""
+
+
+def file_identity(path: Path) -> tuple[int, int, int, int, int]:
+    info = path.stat(follow_symlinks=False)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 @dataclass(frozen=True)
@@ -84,8 +94,8 @@ async def _cleanup_decoder(process, stderr_task):
 
 
 async def _decode_pcm(path):
-    spawn = asyncio.create_task(
-        asyncio.create_subprocess_exec(
+    return await _decode(
+        [
             "flac",
             "--decode",
             "--stdout",
@@ -94,6 +104,18 @@ async def _decode_pcm(path):
             "--endian=little",
             "--sign=signed",
             str(path),
+        ],
+        path,
+        FlacIntegrityError,
+        "FLAC",
+        "flac",
+    )
+
+
+async def _decode(command, path, error, codec, executable):
+    spawn = asyncio.create_task(
+        asyncio.create_subprocess_exec(
+            *command,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -111,8 +133,8 @@ async def _decode_pcm(path):
         await _cleanup_decoder(process, stderr_task)
         raise
     except FileNotFoundError as exc:
-        raise FlacIntegrityError(
-            "FLAC validation requires the 'flac' executable"
+        raise error(
+            f"{codec} validation requires the '{executable}' executable"
         ) from exc
     stderr_task = asyncio.create_task(_stderr_tail(process.stderr))
     digest, size = hashlib.md5(usedforsecurity=False), 0
@@ -123,8 +145,8 @@ async def _decode_pcm(path):
         await process.wait()
         diagnostic = await stderr_task
         if process.returncode:
-            raise FlacIntegrityError(
-                f"FLAC decode/integrity check failed for {path.name}: "
+            raise error(
+                f"{codec} decode/integrity check failed for {path.name}: "
                 f"{diagnostic or 'decoder exited with code ' + str(process.returncode)}"
             )
         return digest.digest(), size
@@ -135,6 +157,51 @@ async def _decode_pcm(path):
         except asyncio.CancelledError:
             await cleanup
             raise
+
+
+async def validate_mp3(path: Path, expected_duration: float | None, budget: float):
+    async def validate():
+        # Mutagen checks the input is actually MP3. Count decoded PCM samples to
+        # measure duration independently of a potentially stale Xing header.
+        audio = await asyncio.to_thread(MP3, path)
+        rate = audio.info.sample_rate
+        expected = expected_duration or audio.info.length
+        _, size = await _decode(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-xerror",
+                "-i",
+                str(path),
+                "-map",
+                "0:a:0",
+                "-ar",
+                str(rate),
+                "-ac",
+                "1",
+                "-f",
+                "s16le",
+                "pipe:1",
+            ],
+            path,
+            Mp3IntegrityError,
+            "MP3",
+            "ffmpeg",
+        )
+        duration = size / (2 * rate)
+        if not duration or abs(duration - expected) > 3:
+            raise Mp3IntegrityError(
+                f"Decoded MP3 duration {duration:.3f}s differs from expected {expected:.3f}s: {path.name}"
+            )
+
+    try:
+        await asyncio.wait_for(validate(), timeout=budget)
+    except asyncio.TimeoutError as exc:
+        raise Mp3IntegrityError(
+            f"MP3 validation timed out after {budget:g}s: {path.name}"
+        ) from exc
 
 
 async def validate_flac(

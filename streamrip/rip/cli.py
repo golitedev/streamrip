@@ -483,7 +483,7 @@ async def id(ctx, source, media_type, id):
 @click.pass_context
 @coro
 async def backfill(ctx, folder, apply, album_artists):
-    """Refresh tags for one complete Qobuz FLAC album."""
+    """Refresh tags for one complete Qobuz album containing FLAC or MP3."""
     config = ctx.obj["config"]
     if config is None:
         raise click.ClickException("Streamrip configuration could not be loaded")

@@ -1,4 +1,4 @@
-"""Plan and apply a metadata-only update to one complete Qobuz FLAC release."""
+"""Plan and apply a metadata-only update to one complete Qobuz release."""
 
 import hashlib
 import json
@@ -10,16 +10,47 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from mutagen import id3
 from mutagen.flac import FLAC
+from mutagen.mp3 import MP3
 
 from ..exceptions import NonStreamableError
 from .album import AlbumMetadata
 from .qobuz import replaygain_tags
-from .tagger import qobuz_file_ids
+from .tagger import CUSTOM_TAG_NAMES, MP3_KEY, qobuz_file_ids
 from .util import get_album_track_ids, safe_get
 
 _AUDIO_SUFFIXES = {".flac", ".m4a", ".mp4", ".mp3", ".ogg", ".opus", ".wav", ".aiff"}
 _TRACK_GAIN = ("replaygain_track_gain", "replaygain_track_peak")
+_BACKFILL_FIELDS = (
+    "releasedate",
+    "qobuz_release_type",
+    "qobuz_group_id",
+    "releasetype",
+    "compilation",
+    "albumartist",
+    "albumartists",
+    *_TRACK_GAIN,
+)
+
+
+def _mp3_frame(key, values):
+    if frame_type := MP3_KEY.get(key):
+        return frame_type(encoding=3, text=values)
+    label = CUSTOM_TAG_NAMES.get(key.upper(), key.upper())
+    return id3.TXXX(encoding=3, desc=label, text=values)
+
+
+def _backfill_tags(audio):
+    if isinstance(audio, FLAC):
+        return dict(audio.tags)
+    frames = {key.casefold(): frame for key, frame in audio.tags.items()}
+    result = {}
+    for key in _BACKFILL_FIELDS:
+        frame = frames.get(_mp3_frame(key, []).HashKey.casefold())
+        if frame is not None:
+            result[key] = [str(value) for value in frame.text]
+    return result
 
 
 def _file_version(path: Path) -> tuple:
@@ -50,10 +81,10 @@ def read_backfill_folder(folder: Path) -> tuple[str, list[_AlbumFile]]:
     for path in sorted(folder.rglob("*")):
         if path.is_dir() or path.suffix.lower() not in _AUDIO_SUFFIXES:
             continue
-        if path.suffix.lower() != ".flac":
-            raise ValueError(f"Backfill requires a FLAC-only album: {path}")
+        if path.suffix.lower() not in {".flac", ".mp3"}:
+            raise ValueError(f"Backfill supports FLAC and MP3: {path}")
         version = _file_version(path)
-        audio = FLAC(path)
+        audio = MP3(path) if path.suffix.lower() == ".mp3" else FLAC(path)
         release, track = qobuz_file_ids(audio)
         if not release or not track:
             raise ValueError(f"Missing Qobuz release or track ID: {path}")
@@ -61,15 +92,18 @@ def read_backfill_folder(folder: Path) -> tuple[str, list[_AlbumFile]]:
             raise ValueError(f"Folder contains multiple Qobuz releases: {path}")
         if track in seen:
             raise ValueError(f"Duplicate Qobuz track ID {track}: {path}")
-        if any(key.casefold().startswith("qobuz_source_") for key in audio.keys()):
+        if any(
+            key.casefold().removeprefix("txxx:").startswith("qobuz_source_")
+            for key in audio.keys()
+        ):
             raise ValueError(f"Track is tagged as part of a playlist album: {path}")
         if _file_version(path) != version:
             raise ValueError(f"File changed while reading tags: {path}")
         album_id = release
         seen.add(track)
-        files.append(_AlbumFile(path, version, track, dict(audio.tags)))
+        files.append(_AlbumFile(path, version, track, _backfill_tags(audio)))
     if album_id is None:
-        raise ValueError(f"No Qobuz FLAC tracks found in {folder}")
+        raise ValueError(f"No Qobuz FLAC or MP3 tracks found in {folder}")
     return album_id, files
 
 
@@ -94,6 +128,8 @@ async def plan_backfill(client, album_id, files, *, album_artists=False):
         album_tags["releasedate"] = [album.releasedate]
     if album.qobuz_release_type is not None:
         album_tags["qobuz_release_type"] = [album.qobuz_release_type]
+    if album.qobuz_group_id is not None:
+        album_tags["qobuz_group_id"] = [album.qobuz_group_id]
     if album.releasetype is not None:
         album_tags["releasetype"] = [album.releasetype]
         album_tags["compilation"] = [album.compilation] if album.compilation else None
@@ -138,24 +174,40 @@ async def plan_backfill(client, album_id, files, *, album_artists=False):
     return plan
 
 
-def _audio_digest(path: Path) -> bytes:
-    """Hash native FLAC stream bytes after the metadata blocks."""
+def _flac_audio_start(source, path):
+    if source.read(4) != b"fLaC":
+        raise ValueError(f"Expected a native FLAC stream: {path}")
+    while True:
+        header = source.read(4)
+        if len(header) != 4:
+            raise ValueError(f"Truncated FLAC metadata: {path}")
+        source.seek(int.from_bytes(header[1:], "big"), os.SEEK_CUR)
+        if header[0] & 128:
+            return source.tell()
+
+
+def _audio_digest(path: Path, audio) -> bytes:
+    """Hash stream bytes independently of Vorbis comments or ID3 tags."""
     with path.open("rb") as source:
-        if source.read(4) != b"fLaC":
-            raise ValueError(f"Expected a native FLAC stream: {path}")
-        while True:
-            header = source.read(4)
-            if len(header) != 4:
-                raise ValueError(f"Truncated FLAC metadata: {path}")
-            source.seek(int.from_bytes(header[1:], "big"), os.SEEK_CUR)
-            if header[0] & 128:
-                break
+        end = source.seek(0, os.SEEK_END)
+        if isinstance(audio, MP3):
+            start = audio.tags.size
+            if end >= 128:
+                source.seek(-128, os.SEEK_END)
+                if source.read(3) == b"TAG":
+                    end -= 128
+        else:
+            source.seek(0)
+            start = _flac_audio_start(source, path)
+        if start >= end:
+            raise ValueError(f"Missing audio frames: {path}")
+        source.seek(start)
         digest = hashlib.sha256()
-        if not (chunk := source.read(1024 * 1024)):
-            raise ValueError(f"Missing FLAC audio frames: {path}")
-        while chunk:
+        while remaining := end - source.tell():
+            chunk = source.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                raise ValueError(f"Audio changed while hashing: {path}")
             digest.update(chunk)
-            chunk = source.read(1024 * 1024)
         return digest.digest()
 
 
@@ -164,22 +216,25 @@ def _stage_file(change: BackfillChange, staged: Path) -> None:
     if _file_version(source) != change.file.version:
         raise ValueError(f"File changed since planning: {source}")
     shutil.copy2(source, staged)
-    audio = FLAC(staged)
+    loader = MP3 if source.suffix.lower() == ".mp3" else FLAC
+    audio = loader(staged)
+    original = _audio_digest(staged, audio)
     for key, value in change.tags.items():
-        if value is None:
+        if isinstance(audio, MP3):
+            frame = _mp3_frame(key, value or [])
+            for alias in list(audio.tags):
+                if alias.casefold() == frame.HashKey.casefold():
+                    del audio.tags[alias]
+            if value is not None:
+                audio.tags.add(frame)
+        elif value is None:
             del audio[key]
         else:
             audio[key] = value
+    expected = dict(audio.tags)
     audio.save()
-    expected = dict(change.file.tags)
-    for key, value in change.tags.items():
-        if value is None:
-            expected.pop(key, None)
-        else:
-            expected[key] = value
-    if dict(FLAC(staged).tags) != expected or _audio_digest(source) != _audio_digest(
-        staged
-    ):
+    written = loader(staged)
+    if dict(written.tags) != expected or original != _audio_digest(staged, written):
         raise ValueError(f"Backfill verification failed: {source}")
 
 

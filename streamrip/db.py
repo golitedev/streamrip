@@ -163,6 +163,29 @@ class Downloads(DatabaseBase):
         "id": ["text", "unique"],
     }
 
+    def verified_flac(self, identity, *, record=False):
+        # The inode survives folder renames. Size and both timestamps invalidate
+        # the cached check after edits, truncations, and inode reuse.
+        identity = (str(identity[0]), str(identity[1]), *identity[2:])
+        with sqlite3.connect(self.path) as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS verified_flacs (device TEXT, inode TEXT, "
+                "size INTEGER, mtime INTEGER, ctime INTEGER, PRIMARY KEY(device, inode))"
+            )
+            if record:
+                conn.execute(
+                    "INSERT OR REPLACE INTO verified_flacs VALUES (?, ?, ?, ?, ?)",
+                    identity,
+                )
+            else:
+                return (
+                    conn.execute(
+                        "SELECT 1 FROM verified_flacs WHERE device=? AND inode=? AND size=? AND mtime=? AND ctime=?",
+                        identity,
+                    ).fetchone()
+                    is not None
+                )
+
     def album_files(self, root: str, source: str, album_id: str):
         with sqlite3.connect(self.path) as conn:
             self._create_album_table(conn)

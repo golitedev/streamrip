@@ -13,7 +13,8 @@ from mutagen.flac import FLAC
 from streamrip.config import Config
 from streamrip.converter import ALAC
 from streamrip.db import Database, Downloads, Failed
-from streamrip.media.album import PendingAlbum
+from streamrip.integrity import validate_flac
+from streamrip.media.album import PendingAlbum, _find_qobuz_album_folder
 from streamrip.media.artwork import remove_artwork_tempdirs
 from streamrip.media.booklet import download_booklets
 from streamrip.media.track import PendingTrack
@@ -209,12 +210,13 @@ async def test_qobuz_resume_finishes_partial_album_and_finds_final_folder(
         assert not pending.check_download_history
         path = Path(pending.folder) / f"{pending.id}.flac"
 
-        async def rip():
+        async def rip(*, replace_path=None, replace_identity=None):
             attempts.append(pending.id)
             if pending.id in failed:
                 raise OSError("truncated transfer")
-            shutil.copyfile(source, path)
-            audio = FLAC(path)
+            target = replace_path or path
+            shutil.copyfile(source, target)
+            audio = FLAC(target)
             audio["QOBUZ_ALBUM_ID"] = str(response["id"])
             audio["QOBUZ_TRACK_ID"] = pending.id
             if pending.id == "2":
@@ -252,3 +254,43 @@ async def test_qobuz_resume_finishes_partial_album_and_finds_final_folder(
     await rerun.rip()
     assert attempts == ["1", "2", "2"]
     assert list(root.iterdir()) == [final]
+
+    cached = AsyncMock(wraps=validate_flac)
+    monkeypatch.setattr("streamrip.media.album.validate_flac", cached)
+    complete = await PendingAlbum(str(response["id"]), client, config, legacy).resolve()
+    await complete.rip()
+    cached.assert_not_awaited()
+
+    damaged = final / "1.flac"
+    damaged.write_bytes(damaged.read_bytes()[:-10])
+    assert FLAC(damaged)["qobuz_track_id"] == ["1"]
+    complete = await PendingAlbum(str(response["id"]), client, config, legacy).resolve()
+    await complete.rip()
+    assert attempts == ["1", "2", "2", "1"]
+    cached.assert_awaited_once()
+    await validate_flac(damaged, repair=False)
+
+
+def test_album_folder_collision_reserves_release_id(tmp_path):
+    original = tmp_path / ("x" * 255)
+    original.mkdir()
+    track = original / "01.flac"
+    shutil.copyfile("tests/silence.flac", track)
+    audio = FLAC(track)
+    audio["qobuz_album_id"] = "other"
+    audio["qobuz_track_id"] = "123"
+    audio.save()
+    config = Config.defaults()
+    config.session.filepaths.folder_format = original.name
+    from streamrip.metadata import AlbumMetadata
+
+    response = json.loads(Path("tests/qobuz_album_resp.json").read_text())
+    album = AlbumMetadata.from_qobuz(response)
+    db = Database(
+        Downloads(str(tmp_path / "downloads.db")), Failed(str(tmp_path / "failed.db"))
+    )
+    target, existing = _find_qobuz_album_folder(
+        str(tmp_path), str(original), album, config, db, {"123"}
+    )
+    assert Path(target).name.endswith(f" [{album.info.id}]")
+    assert len(Path(target).name.encode()) == 255 and not existing

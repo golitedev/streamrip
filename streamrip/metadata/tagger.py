@@ -108,6 +108,7 @@ FLAC_KEY.update(
             "releasedate",
             "releasetype",
             "qobuz_release_type",
+            "qobuz_group_id",
             "work",
             "artists",
             "albumartists",

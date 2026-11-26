@@ -200,12 +200,16 @@ and the downloaded audio properties. Streamrip verifies the fallback FLAC when
 Set `allow_mp3_fallback = true` under `[qobuz]` to try Qobuz quality 1 after
 retriable failures exhaust the configured lossless attempts. This defaults to
 `false`. A successful fallback is saved as a native `.mp3` even when conversion
-is enabled. Album folder templates with a format field can show `Mixed` when
-some tracks use MP3 and others use FLAC.
+is enabled. This option requires `ffmpeg` to verify the decoded duration before
+publishing a fallback. Album folder templates with a format field can show
+`Mixed` when some tracks use MP3 and others use FLAC.
 
 Qobuz album reruns check the release ID and existing audio files before choosing
-a destination. A rerun downloads missing tracks and can finalize an album using
-the audio already on disk. An incomplete album reports its missing track IDs and
+a destination. With `verify_flac` enabled, reused FLACs are decoded once per
+unchanged file. A failed check triggers a staged replacement. A rerun downloads
+missing tracks and can finalize an album using the audio already on disk. If
+Qobuz tracks share a filename, Streamrip adds a track ID suffix to avoid a
+collision. An incomplete album reports its missing track IDs and
 the CLI exits with an error after processing the request. Folder templates that
 include format or quality describe the final output after conversion.
 
@@ -222,12 +226,25 @@ stored in `QOBUZ_SOURCE_*` tags.
 Qobuz box sets use the standard album release type. `QOBUZ_RELEASE_TYPE` retains
 the source value, including `boxset`, on individual files.
 
-### Backfill Qobuz FLAC tags
+### Group Qobuz releases in Navidrome
 
-Use `rip backfill "/path/to/album"` to preview updates for one complete Qobuz FLAC
-album, including disc subfolders. Streamrip matches each file to the release by
+`QOBUZ_GROUP_ID` is shared by tracks from one release or one synthetic Qobuz
+playlist album. Navidrome can use it to group mixed formats and distinguish
+separate releases with the same album title. To opt in, add this to your
+Navidrome configuration and rescan. Existing FLAC and MP3 album folders can get
+the tag through backfill.
+
+```toml
+Tags.qobuz_group_id.Aliases = ["qobuz_group_id", "txxx:qobuz_group_id", "----:com.apple.itunes:qobuz_group_id"]
+PID.Album = "qobuz_group_id|musicbrainz_albumid|albumartistid,album,albumversion,releasedate"
+```
+
+### Backfill Qobuz album tags
+
+Use `rip backfill "/path/to/album"` to preview updates for one complete Qobuz
+album containing FLAC or MP3, including disc subfolders. Streamrip matches each file to the release by
 its stored Qobuz album and track IDs. Add `--apply` to update `RELEASEDATE`,
-`RELEASETYPE`, `QOBUZ_RELEASE_TYPE`, `COMPILATION`, and missing track ReplayGain
+`RELEASETYPE`, `QOBUZ_RELEASE_TYPE`, `QOBUZ_GROUP_ID`, `COMPILATION`, and missing track ReplayGain
 tags. Add `--album-artists` to also replace the album artist tags with Qobuz
 credits.
 

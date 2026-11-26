@@ -16,13 +16,15 @@ from ..client import Client
 from ..config import Config
 from ..db import Database, Downloads
 from ..exceptions import NonStreamableError
-from ..filepath_utils import clean_filename, clean_filepath
+from ..filepath_utils import clean_filepath, disambiguated_name
+from ..integrity import FlacIntegrityError, file_identity, validate_flac
 from ..metadata import AlbumMetadata
 from ..metadata.tagger import qobuz_album_signature, qobuz_file_ids
 from ..metadata.util import get_album_track_ids
 from .artwork import artwork_session, download_artwork, relocate_artwork_tempdir
 from .booklet import download_booklets
 from .media import Media, Pending
+from .semaphore import global_download_semaphore
 from .track import PendingTrack
 
 logger = logging.getLogger("streamrip")
@@ -105,7 +107,8 @@ def _read_album_folder(folder: Path, album_id: str, recorded: dict[str, str]):
         if release_id is not None and release_id != album_id:
             other_editions.add(release_id)
         elif release_id == album_id and track_id:
-            files[track_id] = str(path)
+            if track_id not in files or str(path) in known_paths:
+                files[track_id] = str(path)
         elif (known := known_paths.get(str(path))) and track_id in (None, known):
             files[known] = str(path)
     return files, other_editions
@@ -156,9 +159,7 @@ def _find_qobuz_album_folder(root, advertised, meta, config, db, expected):
         if not others and len(matching) > len(best[1]):
             best = candidate, matching
     if not best[1] and requested_conflict:
-        target = requested.with_name(
-            clean_filename(f"{requested.name} [{meta.info.id}]")
-        )
+        target = requested.with_name(disambiguated_name(requested.name, meta.info.id))
         tracks, others = _read_album_folder(target, meta.info.id, {})
         if others:
             raise ValueError(
@@ -209,9 +210,7 @@ class Album(Media):
         except sqlite3.IntegrityError:
             current = Path(self.folder)
             self.folder = str(
-                current.with_name(
-                    clean_filename(f"{current.name} [{self.meta.info.id}]")
-                )
+                current.with_name(disambiguated_name(current.name, self.meta.info.id))
             )
             self.existing_files, others = _read_album_folder(
                 Path(self.folder), self.meta.info.id, {}
@@ -241,20 +240,71 @@ class Album(Media):
     async def preprocess(self):
         progress.add_title(self.meta.album)
 
+    async def _verify_reused_flac(self, path: Path, identity):
+        database = self.db.downloads
+        if isinstance(database, Downloads) and await asyncio.to_thread(
+            database.verified_flac, identity
+        ):
+            return
+        async with global_download_semaphore(self.config.session.downloads):
+            await validate_flac(
+                path,
+                repair=False,
+                timeout=self.config.session.qobuz.flac_validation_timeout,
+            )
+        if await asyncio.to_thread(file_identity, path) != identity:
+            raise FlacIntegrityError(
+                f"FLAC changed during resume verification: {path.name}"
+            )
+        if isinstance(database, Downloads):
+            await asyncio.to_thread(database.verified_flac, identity, record=True)
+
     async def download(self):
         reused = set(self.existing_files.values()) if self.existing_files else set()
 
         async def _resolve_and_download(pending: PendingTrack) -> str | None:
             item = str(pending.id) if self.existing_files is not None else None
+            replacing = None
+            identity = None
             if item is not None and item in self.existing_files:
-                return self.existing_files[item]
+                path = Path(self.existing_files[item])
+                if (
+                    path.suffix.lower() != ".flac"
+                    or not self.config.session.qobuz.verify_flac
+                ):
+                    return str(path)
+                try:
+                    identity = await asyncio.to_thread(file_identity, path)
+                    await self._verify_reused_flac(path, identity)
+                except (FlacIntegrityError, OSError, mutagen.MutagenError) as error:
+                    self.existing_files.pop(item)
+                    logger.warning(
+                        "Reused FLAC %s failed validation; downloading track %s again (%s)",
+                        path.name,
+                        item,
+                        error,
+                    )
+                    replacing = path
+                else:
+                    return str(path)
             try:
                 track = await pending.resolve()
                 if track is None:
                     if item is not None:
                         self.db.set_failed("qobuz", "track", item)
                     return
-                await track.rip()
+                if replacing is None:
+                    await track.rip()
+                else:
+                    await track.rip(replace_path=replacing, replace_identity=identity)
+                    if identity is not None and Path(track.download_path) != replacing:
+                        try:
+                            if file_identity(replacing) == identity:
+                                replacing.unlink()
+                        except OSError as error:
+                            logger.warning(
+                                "Could not remove failed FLAC %s: %s", replacing, error
+                            )
                 if item is not None:
                     self.existing_files[item] = track.download_path
                     self._remember_files()
@@ -280,8 +330,11 @@ class Album(Media):
             signatures = await asyncio.to_thread(_album_signatures, completed)
             if len(signatures) > 1:
                 hint = (
-                    " Use 'rip backfill' on the complete FLAC album to review updates."
-                    if all(Path(path).suffix.lower() == ".flac" for path in completed)
+                    " Use 'rip backfill' on the complete album to review updates."
+                    if all(
+                        Path(path).suffix.lower() in {".flac", ".mp3"}
+                        for path in completed
+                    )
                     else ""
                 )
                 logger.warning(

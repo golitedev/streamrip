@@ -1,14 +1,15 @@
 import asyncio
+import errno
 import logging
 import os
 import shutil
 from dataclasses import dataclass, field
+from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import aiohttp
 from mutagen import File, MutagenError
-from mutagen.mp3 import MP3
 
 from .. import converter
 from ..client import Client, Downloadable, QobuzClient
@@ -16,8 +17,13 @@ from ..client.qobuz import QobuzDownloadable, QobuzRenditionError
 from ..config import Config
 from ..db import Database
 from ..exceptions import NonStreamableError
-from ..filepath_utils import FILENAME_MAX_BYTES, clean_filename, truncate_str
-from ..integrity import FlacIntegrityError, validate_flac
+from ..filepath_utils import (
+    FILENAME_MAX_BYTES,
+    clean_filename,
+    disambiguated_name,
+    truncate_str,
+)
+from ..integrity import FlacIntegrityError, file_identity, validate_flac, validate_mp3
 from ..lyrics import Lyrics, write_sidecar
 from ..metadata import AlbumMetadata, Covers, TrackMetadata, tag_file
 from ..metadata.tagger import qobuz_file_ids
@@ -78,9 +84,11 @@ class Track(Media):
         if self.is_single:
             add_title(self.meta.title)
 
-    async def rip(self):
+    async def rip(
+        self, *, replace_path: Path | None = None, replace_identity: tuple | None = None
+    ):
         await self.preprocess()
-        destination = Path(self.download_path)
+        destination = replace_path or Path(self.download_path)
         try:
             with TemporaryDirectory(
                 dir=destination.parent, prefix=".streamrip-track-"
@@ -88,7 +96,9 @@ class Track(Media):
                 self.download_path = str(Path(stage) / destination.name)
                 await self.download()
                 try:
-                    await self.postprocess(publish_to=destination)
+                    await self.postprocess(
+                        publish_to=destination, replace_identity=replace_identity
+                    )
                 except Exception:
                     self.db.set_failed(
                         self.downloadable.source, "track", self.meta.info.id
@@ -253,18 +263,17 @@ class Track(Media):
                 if result.repaired:
                     logger.info("Filled missing FLAC MD5: %s", self.meta.title)
             if mp3_fallback:
-                audio = await asyncio.to_thread(MP3, part)
-                expected = self.meta.info.duration
-                if audio.info.length <= 0 or (
-                    expected and abs(audio.info.length - expected) > 3
-                ):
-                    raise MutagenError(
-                        "Qobuz MP3 fallback duration does not match the track"
-                    )
+                await validate_mp3(
+                    part,
+                    self.meta.info.duration,
+                    self.config.session.qobuz.flac_validation_timeout,
+                )
             part.replace(target)
             self.download_path = str(target)
 
-    async def postprocess(self, *, publish_to: Path | None = None):
+    async def postprocess(
+        self, *, publish_to: Path | None = None, replace_identity: tuple | None = None
+    ):
         lyrics = await self._fetch_lyrics()
         qobuz = self.config.session.qobuz
         prefer_synced = qobuz.lyrics_synced or qobuz.lyrics_synced_only
@@ -284,23 +293,22 @@ class Track(Media):
             verify=self.config.session.conversion.enabled or self._used_mp3_fallback,
         )
         if publish_to is not None:
+            if replace_identity is not None:
+                try:
+                    current = file_identity(publish_to)
+                except FileNotFoundError:
+                    pass
+                else:
+                    if current != replace_identity:
+                        raise FileExistsError(
+                            f"Existing FLAC changed during replacement: {publish_to}"
+                        )
             staged = Path(self.download_path)
             target = publish_to.with_suffix(staged.suffix)
-            if self.meta.qobuz_track_id is not None and target.is_file():
-                try:
-                    current = File(target)
-                except MutagenError:
-                    current = None
-                if current is not None:
-                    album_id, track_id = qobuz_file_ids(current)
-                    if album_id not in (
-                        None,
-                        self.meta.album.qobuz_album_id,
-                    ) or track_id not in (None, self.meta.qobuz_track_id):
-                        raise FileExistsError(
-                            f"Destination contains a different Qobuz track: {target}"
-                        )
-            staged.replace(target)
+            if self.meta.qobuz_track_id is None:
+                staged.replace(target)
+            else:
+                target = self._publish_qobuz_track(staged, target)
             self.download_path = str(target)
 
         if lyrics and qobuz.lyrics_mode in {"sidecar", "both"}:
@@ -318,6 +326,46 @@ class Track(Media):
                 )
         self.db.set_downloaded(self.meta.info.id)
         self.db.clear_failed(self.downloadable.source, "track", self.meta.info.id)
+
+    def _publish_qobuz_track(self, staged: Path, requested: Path) -> Path:
+        track_id = self.meta.qobuz_track_id
+        for attempt in count():
+            target = requested
+            if attempt:
+                label = track_id if attempt == 1 else f"{track_id}-{attempt}"
+                target = requested.with_name(
+                    disambiguated_name(requested.stem, label, requested.suffix)
+                )
+            try:
+                try:
+                    os.link(staged, target)
+                except OSError as error:
+                    if error.errno not in {errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS}:
+                        raise
+                    # Reserve the name on filesystems without hard-link support.
+                    target.touch(exist_ok=False)
+                    try:
+                        staged.replace(target)
+                    except BaseException:
+                        target.unlink()
+                        raise
+            except FileExistsError:
+                if target.is_symlink() or not target.is_file():
+                    continue
+                try:
+                    current = File(target)
+                except (OSError, MutagenError):
+                    continue
+                if current is None:
+                    continue
+                album_id, saved_track_id = qobuz_file_ids(current)
+                if saved_track_id != track_id or album_id not in (
+                    None,
+                    self.meta.album.qobuz_album_id,
+                ):
+                    continue
+                staged.replace(target)
+            return target
 
     async def _fetch_lyrics(self) -> Lyrics | None:
         if (

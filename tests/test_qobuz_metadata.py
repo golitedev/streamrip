@@ -130,6 +130,21 @@ def test_qobuz_release_type_and_compilation(raw, release_type, compilation):
     assert album.qobuz_release_type == raw
 
 
+def test_qobuz_group_id_scopes_releases_and_playlists():
+    first = metadata()
+    second = metadata(BASE | {"album": BASE["album"] | {"id": "other-release"}})
+    assert first.album.qobuz_group_id != second.album.qobuz_group_id
+    first.album.use_qobuz_playlist_album("A playlist", playlist_id="one")
+    second.album.use_qobuz_playlist_album("Renamed playlist", playlist_id="one")
+    first_tags = dict(Container.FLAC.get_tag_pairs(first))
+    second_tags = dict(Container.FLAC.get_tag_pairs(second))
+    assert first_tags["QOBUZ_GROUP_ID"] == second_tags["QOBUZ_GROUP_ID"]
+    assert first_tags["QOBUZ_ALBUM_ID"] != second_tags["QOBUZ_ALBUM_ID"]
+    other = metadata()
+    other.album.use_qobuz_playlist_album("A playlist", playlist_id="two")
+    assert other.album.qobuz_group_id != first.album.qobuz_group_id
+
+
 def test_recent_catalog_roles():
     assert contributor_credits(
         "John Coltrane, Soprano Saxophone - Benny Andersson, Mellotron - "

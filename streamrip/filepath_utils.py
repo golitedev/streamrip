@@ -19,6 +19,11 @@ def clean_filename(fn: str, restrict: bool = False) -> str:
     return path
 
 
+def disambiguated_name(stem: str, item_id: str, extension: str = "") -> str:
+    suffix = f" [{truncate_str(clean_filename(item_id), 80)}]{extension}"
+    return truncate_str(stem, FILENAME_MAX_BYTES - len(suffix.encode())) + suffix
+
+
 def clean_filepath(fn: str, restrict: bool = False) -> str:
     path = str(sanitize_filepath(fn))
     if restrict:

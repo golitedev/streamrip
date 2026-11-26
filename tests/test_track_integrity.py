@@ -426,6 +426,25 @@ async def test_multibyte_track_filename_reserves_space_for_suffix(track):
     await asyncio.to_thread(path.touch)
 
 
+async def test_colliding_qobuz_tracks_publish_both_ids(track):
+    track.meta.title = "星" * 105 + " First"
+    track.config.session.filepaths.track_format = "{title}"
+    other = copy.deepcopy(track.meta)
+    other.title = "星" * 105 + " Second"
+    other.qobuz_track_id = other.info.id = "123"
+    second = Track(
+        other, track.downloadable, track.config, track.folder, None, track.db
+    )
+    await asyncio.gather(track.rip(), second.rip())
+    files = list(Path(track.folder).glob("*.flac"))
+    assert {qobuz_file_ids(FLAC(path))[1] for path in files} == {
+        track.meta.info.id,
+        "123",
+    }
+    assert all(len(path.name.encode()) <= 255 for path in files)
+    assert sum(" [" in path.stem for path in files) == 1
+
+
 async def test_invalid_first_download_can_retry_successfully(track):
     download = track.downloadable.download.side_effect
     attempt = 0
