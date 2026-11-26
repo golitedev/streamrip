@@ -183,7 +183,7 @@ async def test_qobuz_booklets_follow_the_final_album_folder(album, make_flac, en
 
 
 async def test_qobuz_resume_finishes_partial_album_and_finds_final_folder(
-    tmp_path, make_flac, monkeypatch
+    tmp_path, make_flac, monkeypatch, caplog
 ):
     response = json.loads(Path("tests/qobuz_album_resp.json").read_text())
     response.update(maximum_bit_depth=24, maximum_sampling_rate=192, track_ids=[1, 2])
@@ -217,6 +217,8 @@ async def test_qobuz_resume_finishes_partial_album_and_finds_final_folder(
             audio = FLAC(path)
             audio["QOBUZ_ALBUM_ID"] = str(response["id"])
             audio["QOBUZ_TRACK_ID"] = pending.id
+            if pending.id == "2":
+                audio["RELEASEDATE"] = "1977-02-04"
             audio.save()
 
         return SimpleNamespace(download_path=str(path), rip=rip)
@@ -241,6 +243,8 @@ async def test_qobuz_resume_finishes_partial_album_and_finds_final_folder(
     final = Path(album.folder)
     assert final.name.endswith("24B-96kHz]")
     assert len(list(final.glob("*.flac"))) == 2
+    assert "reused and new tracks with different release tags" in caplog.text
+    assert "releasedate" not in FLAC(final / "1.flac")
 
     # A separate empty database still discovers legacy files by their tags.
     legacy = Database(Downloads(str(tmp_path / "other.db")), db.failed)

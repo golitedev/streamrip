@@ -15,6 +15,7 @@ _GROUP_NAME = re.compile(
     r"quintet|septet|sextet|trio)\b"
 )
 _CREDIT_SEPARATOR = re.compile(r"((?:\r\n?|\n)[ \t]*-[ \t]+| - )")
+_NAME_SUFFIX = re.compile(r"[^,]+,\s*(?:jr\.?|sr\.?|ii|iii|iv)", re.IGNORECASE)
 _PRODUCER_AFFILIATION = re.compile(
     r"(?P<person>[^,]+?)\s+for\s+.+,\s*(?:inc|corp|ltd|llc)\.?",
     re.IGNORECASE,
@@ -522,7 +523,7 @@ def contributor_credits(
                 logger.debug("Unparsed Qobuz contributor credit: %s", segment)
                 continue
             name, roles = ", ".join(parts[:boundary]), parts[boundary:]
-            if boundary > 1:
+            if boundary > 1 and not _NAME_SUFFIX.fullmatch(name):
                 affiliation = _PRODUCER_AFFILIATION.fullmatch(name)
                 if not affiliation or not {
                     "producer",

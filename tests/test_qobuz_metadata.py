@@ -203,6 +203,14 @@ def test_versions(title, version, expected):
     "raw, expected",
     [
         ("Jane, Composer, Lyricist", {"composer": ["Jane"], "lyricist": ["Jane"]}),
+        (
+            "Chaucey Hollis, Jr., Composer, Lyricist",
+            {"composer": ["Chaucey Hollis, Jr."], "lyricist": ["Chaucey Hollis, Jr."]},
+        ),
+        (
+            "Emilio Estefan, Jr., Composer - Bob, Sr., Writer",
+            {"composer": ["Emilio Estefan, Jr."], "writer": ["Bob, Sr."]},
+        ),
         ("Jane, Producer, UnrecognizedRole", {"producer": ["Jane"]}),
         ("Jane, Main Artist, Engineer", {"engineer": ["Jane"]}),
         ("Jane, MusicPublisher", {}),

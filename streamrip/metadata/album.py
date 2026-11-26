@@ -73,6 +73,27 @@ class AlbumMetadata:
     releasedate: str | None = None
     releasetype: str | None = None
     qobuz_credit_names: list[str] = field(default_factory=list)
+    qobuz_playlist_source: dict[str, str | list[str]] = field(default_factory=dict)
+
+    def use_qobuz_playlist_album(self, title: str) -> None:
+        self.qobuz_playlist_source = {
+            key: value
+            for key in (
+                "album",
+                "albumartist",
+                "albumartists",
+                "date",
+                "year",
+                "originaldate",
+                "releasedate",
+                "releasetype",
+                "compilation",
+            )
+            if (value := getattr(self, key))
+        }
+        self.album = title
+        self.albumartist = "Various Artists"
+        self.albumartists = [self.albumartist]
 
     def get_genres(self) -> str:
         return ", ".join(self.genre)

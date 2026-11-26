@@ -18,7 +18,7 @@ from streamrip.db import Database, Downloads, Failed
 from streamrip.integrity import FlacIntegrityError
 from streamrip.media import track as track_module
 from streamrip.media.track import Track
-from streamrip.metadata import AlbumMetadata, TrackMetadata
+from streamrip.metadata import AlbumMetadata, TrackMetadata, tag_file
 from streamrip.metadata.tagger import qobuz_file_ids
 
 
@@ -407,6 +407,9 @@ async def test_converted_track_reopens_with_qobuz_tags(track, codec, extension):
     track.config.session.conversion.codec = codec
     track.meta.album.releasetype = "compilation"
     track.meta.album.compilation = "1"
+    composers = ["John Darnielle", "Another Composer"]
+    track.meta.credits["composer"] = composers
+    track.meta.composer = ", ".join(composers)
     await track.rip()
     target = Path(track.download_path)
     assert target.suffix == extension
@@ -433,7 +436,8 @@ async def test_converted_track_reopens_with_qobuz_tags(track, codec, extension):
             value = value[0]
         return str(value)
 
-    assert first_tag(composer_key) == track.meta.composer
+    composer_tag = audio.tags[composer_key]
+    assert getattr(composer_tag, "text", composer_tag) == composers
     assert first_tag(date_key) == track.meta.album.date
     if codec == "MP3":
         assert str(audio.tags["TDRL"]) == track.meta.album.releasedate
@@ -450,3 +454,32 @@ async def test_converted_track_reopens_with_qobuz_tags(track, codec, extension):
         assert audio.tags["compilation"] == ["1"]
         assert audio.tags["releasetype"] == ["compilation"]
     track.db.set_downloaded.assert_called_once_with(track.meta.info.id)
+
+    track.meta.album.use_qobuz_playlist_album("Test playlist")
+    await tag_file(str(target), track.meta, None, verify=True)
+    playlist = File(target)
+    keys = {key.casefold() for key in playlist.tags.keys()}
+    assert not keys.intersection(
+        {
+            date_key.casefold(),
+            "year",
+            "originaldate",
+            "releasedate",
+            "releasetype",
+            "compilation",
+            "tdrl",
+            "tcmp",
+            "txxx:originaldate",
+            "txxx:musicbrainz album type",
+            "cpil",
+            "----:com.apple.itunes:originaldate",
+            "----:com.apple.itunes:musicbrainz album type",
+        }
+    )
+    assert any(key.endswith("qobuz_source_releasedate") for key in keys)
+    assert any(key.endswith("qobuz_source_releasetype") for key in keys)
+    album_artist_key = {"MP3": "TPE2", "AAC": "aART", "ALAC": "aART"}.get(
+        codec, "albumartist"
+    )
+    artist_tag = playlist.tags[album_artist_key]
+    assert getattr(artist_tag, "text", artist_tag) == ["Various Artists"]

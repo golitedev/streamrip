@@ -75,7 +75,10 @@ class PendingPlaylistTrack(Pending):
                 album.tracktotal = self.playlist_total
             meta.discnumber = album.disctotal = 1
         if c.set_playlist_to_album:
-            album.album = self.playlist_name
+            if self.client.source == "qobuz":
+                album.use_qobuz_playlist_album(self.playlist_name)
+            else:
+                album.album = self.playlist_name
 
         quality = self.config.session.get_source(self.client.source).quality
         try:

@@ -5,12 +5,14 @@ import os
 import shutil
 import subprocess
 from functools import wraps
+from pathlib import Path
 from typing import Any
 
 import aiofiles
 import aiohttp
 import click
 from click_help_colors import HelpColorsGroup  # type: ignore
+from mutagen import MutagenError
 from rich.logging import RichHandler
 from rich.markdown import Markdown
 from rich.prompt import Confirm
@@ -19,6 +21,8 @@ from rich.traceback import install
 from .. import __version__, db
 from ..config import DEFAULT_CONFIG_PATH, Config, OutdatedConfigError, set_user_defaults
 from ..console import console
+from ..exceptions import NonStreamableError
+from ..metadata.backfill import apply_backfill, plan_backfill, read_backfill_folder
 from ..utils.ssl_utils import get_aiohttp_connector_kwargs
 from .main import Main
 
@@ -462,6 +466,61 @@ async def id(ctx, source, media_type, id):
                 raise click.ClickException(
                     "One or more download items failed or were incomplete"
                 )
+
+
+@rip.command()
+@click.argument("folder", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option(
+    "--apply/--dry-run",
+    default=False,
+    help="Write the planned tag updates. Defaults to a dry run.",
+)
+@click.option(
+    "--album-artists",
+    is_flag=True,
+    help="Also replace album artist tags with Qobuz credits.",
+)
+@click.pass_context
+@coro
+async def backfill(ctx, folder, apply, album_artists):
+    """Refresh tags for one complete Qobuz FLAC album."""
+    config = ctx.obj["config"]
+    if config is None:
+        raise click.ClickException("Streamrip configuration could not be loaded")
+    folder = await asyncio.to_thread(folder.resolve)
+    try:
+        album_id, files = await asyncio.to_thread(read_backfill_folder, folder)
+        config.session.database.downloads_enabled = False
+        config.session.database.failed_downloads_enabled = False
+        with config as cfg:
+            async with Main(cfg) as main:
+                client = await main.get_logged_in_client("qobuz")
+                changes = await plan_backfill(
+                    client, album_id, files, album_artists=album_artists
+                )
+        click.echo(
+            f"Qobuz release {album_id}. {len(changes)} of {len(files)} tracks need updates."
+        )
+        for change in changes:
+            for key, value in change.tags.items():
+                old = json.dumps(change.file.tags.get(key), ensure_ascii=False)
+                new = json.dumps(value, ensure_ascii=False)
+                click.echo(
+                    f"{change.file.path.relative_to(folder)}  {key.upper()}  {old} → {new}"
+                )
+        if apply:
+            await asyncio.to_thread(apply_backfill, folder, files, changes)
+            click.echo(f"Updated {len(changes)} tracks.")
+        else:
+            click.echo("Dry run. Use --apply to write these updates.")
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,
+        MutagenError,
+        NonStreamableError,
+    ) as error:
+        raise click.ClickException(str(error)) from error
 
 
 async def latest_streamrip_version(verify_ssl: bool = True) -> tuple[str, str | None]:

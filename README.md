@@ -209,6 +209,23 @@ download after publication. When playlist numbering is enabled, tracks use the
 playlist's positions and total. The original Qobuz release ID remains available
 in the tags.
 
+With `set_playlist_to_album` enabled, Qobuz playlist tracks share a Various
+Artists album credit. The original release dates, types, and album credits are
+stored in `QOBUZ_SOURCE_*` tags.
+
+### Backfill Qobuz FLAC tags
+
+Use `rip backfill "/path/to/album"` to preview updates for one complete Qobuz FLAC
+album, including disc subfolders. Streamrip matches each file to the release by
+its stored Qobuz album and track IDs. Add `--apply` to update `RELEASEDATE`,
+`RELEASETYPE`, `COMPILATION`, and missing track ReplayGain tags. Add
+`--album-artists` to also replace the album artist tags with Qobuz credits.
+
+Streamrip stages and verifies the changed files before replacing them. It checks
+that their encoded audio is identical and preserves other tags, covers, and lyric
+sidecars. Rescan your music server after updating an album. Album resume warns
+when reused and newly downloaded tracks have different release tags.
+
 ## Installation
 
 First, ensure [Python](https://www.python.org/downloads/) (version 3.10 or greater) and [pip](https://pip.pypa.io/en/stable/installing/) are installed. Then install `ffmpeg`. You may choose not to install this, but some functionality will be limited.

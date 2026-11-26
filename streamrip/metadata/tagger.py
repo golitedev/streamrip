@@ -122,6 +122,17 @@ MP3_KEY["releasedate"] = id3.TDRL
 MP4_FREEFORM = "----:com.apple.iTunes:"
 # Use the release-type field recognized by players for ID3 and MP4.
 CUSTOM_TAG_NAMES = {"RELEASETYPE": "MusicBrainz Album Type"}
+PLAYLIST_RELEASE_FIELDS = frozenset(
+    {
+        "date",
+        "year",
+        "originaldate",
+        "releasedate",
+        "releasetype",
+        "compilation",
+        "albumversion",
+    }
+)
 
 
 class Container(Enum):
@@ -185,6 +196,10 @@ class Container(Enum):
             for key, value in meta.replaygain.items()
             if key not in excluded
         )
+        for key, value in meta.album.qobuz_playlist_source.items():
+            source_key = f"qobuz_source_{key}"
+            if key not in excluded and source_key not in excluded:
+                out.append((source_key.upper(), value))
         return out
 
     def _tag_mp3(self, meta: TrackMetadata, excluded=frozenset()):
@@ -236,9 +251,8 @@ class Container(Enum):
                 MP4_FREEFORM + CUSTOM_TAG_NAMES.get(key, key),
                 [MP4FreeForm(value.encode("utf-8")) for value in values],
             )
-            for key, values in self._qobuz_extra_tags(
-                meta, excluded | {"releasedate"}, MP4_KEY
-            )
+            for key, values in self._qobuz_extra_tags(meta, excluded, MP4_KEY)
+            if key != "RELEASEDATE"
         )
         return out
 
@@ -253,6 +267,10 @@ class Container(Enum):
                     yield key, values if isinstance(values, list) else [values]
 
     def _attr_from_meta(self, meta: TrackMetadata, attr: str) -> str | list[str] | None:
+        if meta.album.qobuz_playlist_source and attr in PLAYLIST_RELEASE_FIELDS:
+            return None
+        if attr == "composer" and (composers := meta.credits.get("composer")):
+            return composers
         if attr == "label":
             return meta.album.info.label
         if attr == "work":
@@ -296,6 +314,33 @@ class Container(Enum):
     def tag_audio(self, audio, tags: list[tuple]):
         for k, v in tags:
             audio[k] = v
+
+    def clear_playlist_release_tags(self, audio):
+        fields = PLAYLIST_RELEASE_FIELDS | {"originalyear", "musicbrainz_albumtype"}
+        if self == Container.MP3:
+            names = {f"txxx:{key}" for key in fields}
+            names.update(
+                {
+                    "tdrc",
+                    "tyer",
+                    "tdat",
+                    "tdrl",
+                    "tdor",
+                    "tory",
+                    "tcmp",
+                    "txxx:musicbrainz album type",
+                }
+            )
+        elif self == Container.AAC:
+            fields |= {"musicbrainz album type"}
+            names = {MP4_FREEFORM.casefold() + key for key in fields} | {"©day", "cpil"}
+        else:
+            names = fields
+        tags = audio if self == Container.MP3 else audio.tags
+        if tags is not None:
+            for key in list(tags.keys()):
+                if key.casefold() in names:
+                    del tags[key]
 
     async def embed_cover(self, audio, cover_path):
         if self in (Container.FLAC, Container.OGG, Container.OPUS):
@@ -352,6 +397,8 @@ async def tag_file(
     audio = container.get_mutagen_class(path)
     tags = container.get_tag_pairs(meta, exclude)
     logger.debug("Writing tags: %s", ", ".join(key for key, _ in tags))
+    if meta.album.qobuz_playlist_source:
+        container.clear_playlist_release_tags(audio)
     container.tag_audio(audio, tags)
     if cover_path is not None:
         await container.embed_cover(audio, cover_path)
@@ -379,3 +426,35 @@ def qobuz_file_ids(audio) -> tuple[str | None, str | None]:
         return value if isinstance(value, str) else None
 
     return read("QOBUZ_ALBUM_ID"), read("QOBUZ_TRACK_ID")
+
+
+def qobuz_album_signature(audio) -> tuple:
+    tags = {key.casefold(): value for key, value in (audio.tags or {}).items()}
+    fields = (
+        ("releasedate", "tdrl", "©day"),
+        ("albumartist", "tpe2", "aart"),
+        ("albumartists", "txxx:albumartists", MP4_FREEFORM.casefold() + "albumartists"),
+        (
+            "releasetype",
+            "txxx:musicbrainz album type",
+            MP4_FREEFORM.casefold() + "musicbrainz album type",
+        ),
+        ("compilation", "tcmp", "cpil"),
+    )
+    signature = []
+    for aliases in fields:
+        value = next((tags[key] for key in aliases if key in tags), ())
+        value = getattr(value, "text", value)
+        if not isinstance(value, (list, tuple)):
+            value = (value,)
+        signature.append(
+            tuple(
+                item.decode("utf-8", errors="replace")
+                if isinstance(item, bytes)
+                else "1"
+                if item is True
+                else str(item)
+                for item in value
+            )
+        )
+    return tuple(signature)

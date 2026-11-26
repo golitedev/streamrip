@@ -18,7 +18,7 @@ from ..db import Database, Downloads
 from ..exceptions import NonStreamableError
 from ..filepath_utils import clean_filename, clean_filepath
 from ..metadata import AlbumMetadata
-from ..metadata.tagger import qobuz_file_ids
+from ..metadata.tagger import qobuz_album_signature, qobuz_file_ids
 from ..metadata.util import get_album_track_ids
 from .artwork import artwork_session, download_artwork, relocate_artwork_tempdir
 from .booklet import download_booklets
@@ -27,6 +27,18 @@ from .track import PendingTrack
 
 logger = logging.getLogger("streamrip")
 _album_locks: WeakValueDictionary = WeakValueDictionary()
+
+
+def _album_signatures(paths):
+    signatures = set()
+    for path in paths:
+        try:
+            audio = mutagen.File(path)
+        except (OSError, mutagen.MutagenError):
+            continue
+        if audio is not None:
+            signatures.add(qobuz_album_signature(audio))
+    return signatures
 
 
 async def rip_album_batches(batches):
@@ -230,6 +242,8 @@ class Album(Media):
         progress.add_title(self.meta.album)
 
     async def download(self):
+        reused = set(self.existing_files.values()) if self.existing_files else set()
+
         async def _resolve_and_download(pending: PendingTrack) -> str | None:
             item = str(pending.id) if self.existing_files is not None else None
             if item is not None and item in self.existing_files:
@@ -260,6 +274,16 @@ class Album(Media):
                 logger.error(f"Album track processing error: {result}")
             elif isinstance(result, str):
                 self.downloaded_paths.append(result)
+
+        completed = set(self.downloaded_paths)
+        if (completed & reused) and (completed - reused):
+            signatures = await asyncio.to_thread(_album_signatures, completed)
+            if len(signatures) > 1:
+                logger.warning(
+                    "Album %r contains reused and new tracks with different release tags. "
+                    "Music servers can split the album. Use 'rip backfill' on the complete FLAC album to review updates.",
+                    self.meta.album,
+                )
 
     async def postprocess(self):
         progress.remove_title(self.meta.album)
