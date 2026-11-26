@@ -183,9 +183,8 @@ class QobuzClient(Client):
         self.logged_in = False
         self.config = config
         rpm = config.session.downloads.requests_per_minute
-        self._request_interval = 60 / rpm if rpm > 0 else 0
+        self.rate_limiter = self.get_rate_limiter(rpm)
         self._next_request = 0.0
-        self._request_lock = asyncio.Lock()
         self.secret: Optional[str] = None
         self._media_session: aiohttp.ClientSession | None = None
 
@@ -556,14 +555,16 @@ class QobuzClient(Client):
 
     async def _wait_for_api_slot(self):
         loop = asyncio.get_running_loop()
-        async with self._request_lock:
-            # A concurrent response can extend the deadline while we wait.
-            while (delay := self._next_request - loop.time()) > 0:  # noqa: ASYNC110
+        while True:
+            if (delay := self._next_request - loop.time()) > 0:
                 await asyncio.sleep(delay)
-            self._next_request = loop.time() + self._request_interval
+                continue
+            async with self.rate_limiter:
+                if self._next_request <= loop.time():
+                    return
 
     def defer_rate_limited(self, retry_after: str | None):
-        delay = max(1.0, self._request_interval)
+        delay = 1.0
         if retry_after:
             value = retry_after.strip()
             try:
@@ -575,7 +576,7 @@ class QobuzClient(Client):
                         date = date.replace(tzinfo=timezone.utc)
                     delay = max(0, (date - datetime.now(timezone.utc)).total_seconds())
             except (ValueError, OverflowError, TypeError):
-                delay = max(1.0, self._request_interval)
+                pass
         self._next_request = max(
             self._next_request, asyncio.get_running_loop().time() + delay
         )

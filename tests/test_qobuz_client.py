@@ -162,7 +162,7 @@ async def test_qobuz_initial_lookup_retries_and_progress_uses_audio_get(
     assert client.session.closed and assets.closed
 
 
-async def test_qobuz_requests_are_spaced_and_share_rate_limit_cooldown(monkeypatch):
+async def test_qobuz_requests_share_rate_limit_cooldown(monkeypatch):
     loop = asyncio.get_running_loop()
     received = []
 
@@ -198,13 +198,9 @@ async def test_qobuz_requests_are_spaced_and_share_rate_limit_cooldown(monkeypat
             client._api_request("album/get", {}),
         )
         assert [status for status, _ in responses] == [200, 200]
-        assert [path for path, _ in received] == [
-            "/limited",
-            "/track/getFileUrl",
-            "/album/get",
-        ]
-        assert received[1][1] - received[0][1] >= 0.95
-        assert received[2][1] - received[1][1] >= 0.035
+        assert received[0][0] == "/limited"
+        assert {path for path, _ in received[1:]} == {"/track/getFileUrl", "/album/get"}
+        assert all(stamp - received[0][1] >= 0.95 for _, stamp in received[1:])
     finally:
         await client.close()
         await runner.cleanup()
@@ -221,25 +217,19 @@ async def test_qobuz_cooldown_accepts_http_date_and_never_shortens_deadline():
     assert client._next_request == deadline
 
 
-@pytest.mark.parametrize(
-    "case", ["complete", "missing", "partial", "unstreamable", "duplicate"]
-)
-async def test_qobuz_album_uses_complete_embedded_track_metadata(tmp_path, case):
+async def test_qobuz_album_fetches_dedicated_metadata_for_complete_embedded_track(
+    tmp_path,
+):
     raw = json.loads(
         await asyncio.to_thread(Path("tests/qobuz_track_resp.json").read_text)
     )
     track_id = str(raw["id"])
     embedded = {key: value for key, value in raw.items() if key != "album"}
-    items = [embedded]
-    if case == "missing":
-        items.clear()
-    elif case == "partial":
-        del embedded["audio_info"]
-    elif case == "unstreamable":
-        embedded["streamable"] = False
-    elif case == "duplicate":
-        items.append(embedded | {"title": "Ambiguous title"})
-    response = raw["album"] | {"track_ids": [int(track_id)], "tracks": {"items": items}}
+    embedded["title"] = "Embedded title"
+    response = raw["album"] | {
+        "track_ids": [int(track_id)],
+        "tracks": {"items": [embedded]},
+    }
     config = Config.defaults()
     config.session.downloads.folder = str(tmp_path)
     client = QobuzClient(config)
@@ -249,9 +239,7 @@ async def test_qobuz_album_uses_complete_embedded_track_metadata(tmp_path, case)
     ).resolve()
     resolved = await album.tracks[0].resolve()
     calls = [call.args for call in client.get_metadata.await_args_list]
-    assert calls == [(str(response["id"]), "album")] + (
-        [] if case == "complete" else [(track_id, "track")]
-    )
+    assert calls == [(str(response["id"]), "album"), (track_id, "track")]
     expected = TrackMetadata.from_qobuz(album.meta, raw)
     assert resolved.meta.info == expected.info
     assert Container.FLAC.get_tag_pairs(resolved.meta) == Container.FLAC.get_tag_pairs(

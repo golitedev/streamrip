@@ -27,35 +27,13 @@ from ..integrity import FlacIntegrityError, file_identity, validate_flac, valida
 from ..lyrics import Lyrics, write_sidecar
 from ..metadata import AlbumMetadata, Covers, TrackMetadata, tag_file
 from ..metadata.tagger import qobuz_file_ids
-from ..metadata.util import safe_get
 from ..progress import add_title, get_progress_callback, remove_title
 from .artwork import artwork_session, download_artwork
 from .media import Media, Pending
+from .qobuz_metadata import QobuzMetadataArchive
 from .semaphore import global_download_semaphore
 
 logger = logging.getLogger("streamrip")
-
-# Fields present in Qobuz's full embedded album tracks, including nullable tags.
-# Composer and structured artists can be omitted independently of completeness.
-_QOBUZ_EMBEDDED_FIELDS = {
-    "title": str,
-    "track_number": int,
-    "media_number": int,
-    "duration": (int, float),
-    "parental_warning": bool,
-    "performer": dict,
-    "performers": str,
-    "audio_info": dict,
-    "maximum_bit_depth": (int, type(None)),
-    "maximum_sampling_rate": (int, float, type(None)),
-    "isrc": (str, type(None)),
-    "copyright": (str, type(None)),
-    "version": (str, type(None)),
-    "work": (str, type(None)),
-    "release_date_download": (str, type(None)),
-    "release_date_stream": (str, type(None)),
-    "release_date_original": (str, type(None)),
-}
 
 
 def _retryable_qobuz_error(error: Exception, *, changes_quality: bool) -> bool:
@@ -487,40 +465,7 @@ class PendingTrack(Pending):
     # cover_path is None <==> Artwork for this track doesn't exist in API
     cover_path: str | None
     check_download_history: bool = True
-    embedded_qobuz_track: dict | None = None
-
-    def _embedded_metadata(self) -> TrackMetadata | None:
-        raw = self.embedded_qobuz_track
-        if (
-            raw is None
-            or raw.get("streamable") is not True
-            or str(raw.get("id")) != str(self.id)
-            or not all(
-                key in raw and isinstance(raw[key], kind)
-                for key, kind in _QOBUZ_EMBEDDED_FIELDS.items()
-            )
-        ):
-            return None
-        if (
-            not raw["title"].strip()
-            or not isinstance(safe_get(raw, "performer", "name"), str)
-            or not raw["performer"]["name"].strip()
-            or type(raw["track_number"]) is not int
-            or type(raw["media_number"]) is not int
-            or raw["track_number"] < 1
-            or raw["media_number"] < 1
-            or ("artists" in raw and not isinstance(raw["artists"], (list, type(None))))
-            or (
-                "composer" in raw
-                and not isinstance(raw["composer"], (dict, type(None)))
-            )
-        ):
-            return None
-        try:
-            meta = TrackMetadata.from_qobuz(self.album, raw)
-        except (KeyError, TypeError, ValueError, AttributeError, AssertionError):
-            return None
-        return meta if meta is not None and meta.info.duration is not None else None
+    qobuz_metadata: QobuzMetadataArchive | None = field(default=None, repr=False)
 
     async def resolve(self) -> Track | None:
         if self.check_download_history and self.db.downloaded(self.id):
@@ -530,21 +475,19 @@ class PendingTrack(Pending):
             return None
 
         source = self.client.source
-        meta = self._embedded_metadata() if source == "qobuz" else None
-        if meta is None:
-            try:
-                resp = await self.client.get_metadata(self.id, "track")
-            except NonStreamableError as e:
-                logger.error(
-                    f"Track {self.id} not available for stream on {source}: {e}"
-                )
-                return None
+        try:
+            resp = await self.client.get_metadata(self.id, "track")
+        except NonStreamableError as e:
+            logger.error(f"Track {self.id} not available for stream on {source}: {e}")
+            return None
 
-            try:
-                meta = TrackMetadata.from_resp(self.album, source, resp)
-            except Exception as e:
-                logger.error(f"Error building track metadata for {self.id}: {e}")
-                return None
+        if self.qobuz_metadata is not None:
+            self.qobuz_metadata.record_track(str(self.id), resp)
+        try:
+            meta = TrackMetadata.from_resp(self.album, source, resp)
+        except Exception as e:
+            logger.error(f"Error building track metadata for {self.id}: {e}")
+            return None
 
         if meta is None:
             logger.error(f"Track {self.id} not available for stream on {source}")

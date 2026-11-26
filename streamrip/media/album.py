@@ -9,6 +9,7 @@ from pathlib import Path
 from string import Formatter
 from weakref import WeakValueDictionary
 
+import aiohttp
 import mutagen
 
 from .. import progress
@@ -20,33 +21,16 @@ from ..filepath_utils import clean_filepath, disambiguated_name
 from ..integrity import FlacIntegrityError, file_identity, validate_flac
 from ..metadata import AlbumMetadata
 from ..metadata.tagger import qobuz_album_signature, qobuz_file_ids
-from ..metadata.util import get_album_track_ids, safe_get
+from ..metadata.util import get_album_track_ids
 from .artwork import artwork_session, download_artwork, relocate_artwork_tempdir
 from .booklet import download_booklets
 from .media import Media, Pending
+from .qobuz_metadata import QobuzMetadataArchive
 from .semaphore import global_download_semaphore
 from .track import PendingTrack
 
 logger = logging.getLogger("streamrip")
 _album_locks: WeakValueDictionary = WeakValueDictionary()
-
-
-def _qobuz_embedded_tracks(response: dict) -> dict[str, dict]:
-    items = safe_get(response, "tracks", "items")
-    if not isinstance(items, list):
-        return {}
-    embedded = {}
-    duplicates = set()
-    for item in items:
-        if not isinstance(item, dict) or item.get("id") is None:
-            continue
-        track_id = str(item["id"])
-        if track_id in embedded:
-            duplicates.add(track_id)
-        embedded[track_id] = item
-    for track_id in duplicates:
-        del embedded[track_id]
-    return embedded
 
 
 def _album_signatures(paths):
@@ -203,6 +187,7 @@ class Album(Media):
     existing_files: dict[str, str] | None = None
     expected_ids: tuple[str, ...] = ()
     qobuz_client: Client | None = None
+    qobuz_metadata: QobuzMetadataArchive | None = field(default=None, repr=False)
 
     async def rip(self):
         if self.qobuz_client is None:
@@ -362,6 +347,38 @@ class Album(Media):
                     hint,
                 )
 
+    async def _save_qobuz_metadata(self, archive: QobuzMetadataArchive):
+        folder = Path(self.folder)
+        await asyncio.to_thread(archive.load_existing, folder)
+        # A resumed download can reuse audio that predates the metadata file.
+        if self.qobuz_client is not None and self.existing_files:
+
+            async def fetch(track_id: str):
+                try:
+                    response = await self.qobuz_client.get_metadata(track_id, "track")
+                except (
+                    NonStreamableError,
+                    aiohttp.ClientError,
+                    asyncio.TimeoutError,
+                ) as error:
+                    logger.warning(
+                        "Could not archive Qobuz track %s (%s)",
+                        track_id,
+                        type(error).__name__,
+                    )
+                else:
+                    archive.record_track(track_id, response)
+
+            await asyncio.gather(
+                *(
+                    fetch(track_id)
+                    for track_id in archive.expected_tracks
+                    if track_id in self.existing_files
+                    and track_id not in archive.tracks
+                )
+            )
+        await asyncio.to_thread(archive.save, folder)
+
     async def postprocess(self):
         progress.remove_title(self.meta.album)
         missing = [
@@ -376,6 +393,13 @@ class Album(Media):
             and len(set(self.downloaded_paths)) == len(self.tracks)
         ):
             await asyncio.to_thread(self._finalize_folder)
+        if self.qobuz_metadata is not None:
+            try:
+                await self._save_qobuz_metadata(self.qobuz_metadata)
+            except (OSError, ValueError) as error:
+                logger.warning(
+                    "Could not save Qobuz metadata for %r: %s", self.meta.album, error
+                )
         booklets = self.meta.info.booklets
         if booklets and self.config.session.qobuz.download_booklets:
             await download_booklets(
@@ -509,8 +533,11 @@ class PendingAlbum(Pending):
         tracklist = get_album_track_ids(self.client.source, resp)
         if recover:
             tracklist = list(dict.fromkeys(map(str, tracklist)))
-        embedded_tracks = (
-            _qobuz_embedded_tracks(resp) if self.client.source == "qobuz" else {}
+        qobuz_metadata = (
+            QobuzMetadataArchive(resp, tuple(dict.fromkeys(map(str, tracklist))))
+            if self.client.source == "qobuz"
+            and self.config.session.qobuz.save_metadata_json
+            else None
         )
         downloads = self.config.session.downloads
         folder_root = downloads.folder
@@ -537,7 +564,7 @@ class PendingAlbum(Pending):
                 db=self.db,
                 cover_path=embed_cover,
                 check_download_history=not recover,
-                embedded_qobuz_track=embedded_tracks.get(str(id)),
+                qobuz_metadata=qobuz_metadata,
             )
             for id in tracklist
         ]
@@ -551,4 +578,5 @@ class PendingAlbum(Pending):
             folder_root,
             expected_ids=tuple(map(str, tracklist)) if recover else (),
             qobuz_client=self.client if recover else None,
+            qobuz_metadata=qobuz_metadata,
         )

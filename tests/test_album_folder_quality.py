@@ -10,14 +10,18 @@ import pytest
 from aiohttp import web
 from mutagen.flac import FLAC
 
+from streamrip.client.qobuz import QobuzClient
 from streamrip.config import Config
 from streamrip.converter import ALAC
-from streamrip.db import Database, Downloads, Failed
+from streamrip.db import Database, Downloads, Dummy, Failed
+from streamrip.exceptions import NonStreamableError
 from streamrip.integrity import validate_flac
 from streamrip.media.album import PendingAlbum, _find_qobuz_album_folder
 from streamrip.media.artwork import remove_artwork_tempdirs
 from streamrip.media.booklet import download_booklets
-from streamrip.media.track import PendingTrack
+from streamrip.media.qobuz_metadata import FILENAME
+from streamrip.media.track import PendingTrack, Track
+from streamrip.metadata import tag_file
 
 
 @pytest.fixture
@@ -269,6 +273,116 @@ async def test_qobuz_resume_finishes_partial_album_and_finds_final_folder(
     assert attempts == ["1", "2", "2", "1"]
     cached.assert_awaited_once()
     await validate_flac(damaged, repair=False)
+
+
+async def test_qobuz_metadata_sidecar_keeps_raw_responses_across_resume(
+    tmp_path, make_flac, monkeypatch
+):
+    raw = json.loads(
+        await asyncio.to_thread(Path("tests/qobuz_track_resp.json").read_text)
+    )
+    album_id = str(raw["album"]["id"])
+    first = str(raw["id"])
+    second = str(int(first) + 1)
+    raw["performers"] = "Jean Dœ, Producer\r - Jane Doe, Composer"
+    raw["has_lyrics"] = True
+    raw["extra_metadata"] = {
+        "catalogue_node": [4, None, "x"],
+        "user_auth_token": "private",
+    }
+    response = raw["album"] | {
+        "maximum_bit_depth": 24,
+        "maximum_sampling_rate": 192,
+        "track_ids": [int(first), int(second)],
+        "tracks": {"items": [{"id": int(first)}, {"id": int(second)}]},
+        "goodies": [
+            {"url": "https://example.com/booklet.pdf?Signature=private"},
+            {"url": "https://example.com/booklet.pdf?lang=fr"},
+        ],
+    }
+    config = Config.defaults()
+    config.session.downloads.folder = str(tmp_path / "library")
+    config.session.filepaths.folder_format = "{title} [{bit_depth}B-{sampling_rate}kHz]"
+    config.session.artwork.embed = config.session.artwork.save_artwork = False
+    config.session.qobuz.download_booklets = False
+    config.session.qobuz.save_metadata_json = True
+    client = QobuzClient(config)
+    db = Database(Dummy(), Dummy())
+    calls = []
+    second_available = False
+
+    async def get_metadata(item, kind):
+        calls.append((item, kind))
+        if kind == "album":
+            return response
+        if item == first:
+            return raw
+        if not second_available:
+            raise NonStreamableError("unavailable")
+        return raw | {"id": int(second), "title": "Second track"}
+
+    client.get_metadata = get_metadata
+    seed, _, _ = make_flac(bits=16, unset=False, sample_rate=48000)
+
+    async def rip_track(track):
+        path = Path(track.folder) / f"{track.meta.info.id}.flac"
+        await asyncio.to_thread(shutil.copyfile, seed, path)
+        await tag_file(str(path), track.meta, None)
+        track.download_path = str(path)
+
+    monkeypatch.setattr(Track, "rip", rip_track)
+    pending = PendingAlbum(album_id, client, config, db)
+    try:
+        partial = await pending.resolve()
+        with pytest.raises(RuntimeError, match="Incomplete album"):
+            await partial.rip()
+        first_sidecar = Path(partial.folder) / FILENAME
+        saved = json.loads(await asyncio.to_thread(first_sidecar.read_text))
+        assert calls == [(album_id, "album"), (first, "track"), (second, "track")]
+        assert saved["missing_track_ids"] == [second]
+        assert saved["album"]["tracks"] == response["tracks"]
+        assert saved["album"]["goodies"] == [
+            {"url": None},
+            {"url": "https://example.com/booklet.pdf?lang=fr"},
+        ]
+        assert saved["tracks"][first] == raw | {
+            "extra_metadata": {"catalogue_node": [4, None, "x"]}
+        }
+
+        calls.clear()
+        second_available = True
+        album = await pending.resolve()
+        await album.rip()
+        final = Path(album.folder)
+        sidecar = final / FILENAME
+        saved = json.loads(await asyncio.to_thread(sidecar.read_text))
+        assert final.name.endswith("[16B-48kHz]")
+        assert not first_sidecar.exists()
+        assert calls == [(album_id, "album"), (second, "track")]
+        assert saved["missing_track_ids"] == []
+        assert set(saved["tracks"]) == {first, second}
+
+        # A complete archive avoids repeat lookups on a subsequent resume.
+        calls.clear()
+        await (await pending.resolve()).rip()
+        assert calls == [(album_id, "album")]
+
+        # A pre-sidecar album fetches missing metadata once, without new audio.
+        await asyncio.to_thread(sidecar.unlink)
+        calls.clear()
+        await (await pending.resolve()).rip()
+        assert calls[0] == (album_id, "album")
+        assert set(calls[1:]) == {(first, "track"), (second, "track")}
+        assert json.loads(await asyncio.to_thread(sidecar.read_text)) == saved
+
+        await asyncio.to_thread(sidecar.unlink)
+        config.session.qobuz.save_metadata_json = False
+        calls.clear()
+        await (await pending.resolve()).rip()
+        assert calls == [(album_id, "album")]
+        assert not sidecar.exists()
+    finally:
+        await client.close()
 
 
 def test_album_folder_collision_reserves_release_id(tmp_path):

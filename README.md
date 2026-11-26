@@ -97,6 +97,17 @@ With `download_booklets = true` under `[qobuz]`, PDF booklets are saved in the
 album folder as `booklet.pdf`, `booklet-2.pdf`, and so on. Existing booklets are
 kept, and booklet download errors are logged without failing the album's audio.
 
+Set `save_metadata_json = true` under `[qobuz]` to save `qobuz-metadata.json`
+in the final album folder. It contains the complete catalog album response under
+`album` and the dedicated catalog track responses under `tracks`, keyed by Qobuz
+track ID. It preserves raw credits and fields beyond the FLAC tags. Credentials
+and signed URLs are excluded. The option defaults to `false`.
+
+The sidecar reuses the catalog calls made during a fresh album download. On a
+rerun, it keeps previously saved track responses and looks up reused tracks
+whose dedicated response is missing. Any track IDs without a dedicated response
+are listed under `missing_track_ids`.
+
 ## Qobuz lyrics
 
 Qobuz lyrics are optional and disabled by default. Configure them under `[qobuz]`

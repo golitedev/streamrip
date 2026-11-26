@@ -119,6 +119,20 @@ def test_config_throws_outdated():
         _ = Config(OLD_CONFIG)
 
 
+def test_qobuz_metadata_sidecar_setting_roundtrips_from_legacy_config(
+    sample_config_data,
+):
+    assert not sample_config_data.qobuz.save_metadata_json
+    sample_config_data.qobuz.save_metadata_json = True
+    sample_config_data.update_toml()
+    assert ConfigData.from_toml(
+        sample_config_data.toml.as_string()
+    ).qobuz.save_metadata_json
+    sample_config_data.toml["qobuz"]["save_metadata_json"] = "yes"
+    with pytest.raises(ValueError, match="save_metadata_json"):
+        ConfigData.from_toml(sample_config_data.toml.as_string())
+
+
 def test_config_file_update():
     tmp_conf = "tests/test_config_old2.toml"
     shutil.copy("tests/test_config_old.toml", tmp_conf)

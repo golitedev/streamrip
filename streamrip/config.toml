@@ -31,6 +31,8 @@ quality_fallback = "disabled"
 allow_mp3_fallback = false
 # Save any PDF booklets Qobuz supplies in the album folder
 download_booklets = true
+# Save Qobuz album and track API metadata beside the downloaded album.
+save_metadata_json = false
 # Decode and validate FLAC downloads before tagging/conversion. Fill missing MD5s
 # without re-encoding. Requires the 'flac' command-line tool; errors fail the track.
 verify_flac = true

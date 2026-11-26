@@ -47,6 +47,7 @@ class QobuzConfig:
     lyrics_synced: bool = True
     lyrics_synced_only: bool = False
     lyrics_overwrite: bool = False
+    save_metadata_json: bool = False
 
     def __post_init__(self):
         if not isinstance(self.quality_fallback, str) or self.quality_fallback not in {
@@ -69,6 +70,7 @@ class QobuzConfig:
             "lyrics_synced",
             "lyrics_synced_only",
             "lyrics_overwrite",
+            "save_metadata_json",
         ):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"qobuz.{name} must be true or false")
