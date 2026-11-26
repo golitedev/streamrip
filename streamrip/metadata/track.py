@@ -8,8 +8,10 @@ from typing import Optional
 from .album import AlbumMetadata
 from .qobuz import (
     artist_credit,
+    availability_date,
     contributor_credits,
     name_key,
+    release_date,
     replaygain_tags,
     structured_artists,
     text,
@@ -51,6 +53,8 @@ class TrackMetadata:
     itunesadvisory: str | None = None
     copyright: str | None = None
     replaygain: dict[str, str] = field(default_factory=dict)
+    qobuz_track_releasedate: str | None = None
+    qobuz_track_originaldate: str | None = None
 
     @classmethod
     def from_qobuz(cls, album: AlbumMetadata, resp: dict) -> TrackMetadata | None:
@@ -97,6 +101,8 @@ class TrackMetadata:
         sampling_rate = typed(resp.get("maximum_sampling_rate"), int | float | None)
         warning = resp.get("parental_warning")
         explicit = warning is True
+        releasedate = availability_date(resp)
+        originaldate = release_date(resp.get("release_date_original"))
         duration = resp.get("duration")
         if (
             isinstance(duration, bool)
@@ -136,6 +142,12 @@ class TrackMetadata:
             else None,
             copyright=text(resp.get("copyright")),
             replaygain=replaygain_tags(resp.get("audio_info")),
+            qobuz_track_releasedate=(
+                releasedate if releasedate != album.releasedate else None
+            ),
+            qobuz_track_originaldate=(
+                originaldate if originaldate != album.originaldate else None
+            ),
         )
 
     @classmethod

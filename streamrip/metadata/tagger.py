@@ -104,6 +104,7 @@ FLAC_KEY.update(
         for v in (
             "label",
             "barcode",
+            "albumcomposer",
             "originaldate",
             "releasedate",
             "releasetype",
@@ -114,6 +115,8 @@ FLAC_KEY.update(
             "albumartists",
             "qobuz_album_id",
             "qobuz_track_id",
+            "qobuz_track_releasedate",
+            "qobuz_track_originaldate",
             "itunesadvisory",
         )
     }
@@ -133,6 +136,7 @@ PLAYLIST_RELEASE_FIELDS = frozenset(
         "releasetype",
         "compilation",
         "albumversion",
+        "albumcomposer",
     }
 )
 
@@ -294,6 +298,8 @@ class Container(Enum):
             "lyrics",
             "artists",
             "qobuz_track_id",
+            "qobuz_track_releasedate",
+            "qobuz_track_originaldate",
             "itunesadvisory",
         }
         if attr in in_trackmetadata:

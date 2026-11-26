@@ -491,6 +491,7 @@ def contributor_credits(
             )
             replacements[marker] = name
     dangling_name = False
+    established_credit = False
     segments = _CREDIT_SEPARATOR.split(protected)
     for separator, segment in zip(["", *segments[1::2]], segments[::2]):
         for marker, name in replacements.items():
@@ -510,13 +511,14 @@ def contributor_credits(
             ):
                 anchored, boundary = candidate, size
                 break
-        # An unanchored name containing " - " cannot safely be distinguished
-        # from a credit separator. Do not turn its last word into an artist.
         if "," not in segment:
             dangling_name = bool(segment)
             logger.debug("Unparsed Qobuz contributor credit: %s", segment)
             continue
-        if dangling_name and separator == " - " and not anchored:
+        ambiguous = dangling_name and separator == " - " and not anchored
+        # An inline dash can be part of a name. Require an established credit
+        # list before recovering roles that follow a bare name.
+        if ambiguous and not established_credit:
             dangling_name = False
             logger.debug("Unparsed Qobuz contributor credit: %s", segment)
             continue
@@ -550,6 +552,10 @@ def contributor_credits(
         if not name:
             continue
         unknown_roles = any(role_key(role) not in KNOWN_ROLES for role in roles)
+        if ambiguous and (unknown_roles or name_key(name) in {"n/a", "spoken words"}):
+            logger.debug("Unparsed Qobuz contributor credit: %s", segment)
+            continue
+        established_credit = True
         for role in roles:
             key = role_key(role)
             if key not in ROLE_TAGS and key not in PERFORMER_ROLES:
@@ -563,7 +569,7 @@ def contributor_credits(
                 continue
             if (
                 key in {"mainartist", "featuredartist"}
-                and unknown_roles
+                and (ambiguous or unknown_roles)
                 and name_key(name) not in corroborated_artists
             ):
                 # Preserve engineering/writing credits without promoting an
@@ -636,3 +642,11 @@ def release_date(value) -> str | None:
         except ValueError:
             pass
     return None
+
+
+def availability_date(response: dict) -> str | None:
+    return (
+        release_date(response.get("release_date_download"))
+        or release_date(response.get("release_date_stream"))
+        or release_date(response.get("release_date"))
+    )

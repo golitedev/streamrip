@@ -9,6 +9,7 @@ from ..filepath_utils import clean_filename, clean_filepath
 from .covers import Covers
 from .qobuz import (
     artist_credit,
+    availability_date,
     corroborates_group_credit,
     description_text,
     name_key,
@@ -88,6 +89,7 @@ class AlbumMetadata:
                 "album",
                 "albumartist",
                 "albumartists",
+                "albumcomposer",
                 "date",
                 "year",
                 "originaldate",
@@ -146,11 +148,7 @@ class AlbumMetadata:
         genre = text(safe_get(resp, "genre", "name"))
         genres = [genre] if genre else []
         originaldate = release_date(resp.get("release_date_original"))
-        releasedate = (
-            release_date(resp.get("release_date_download"))
-            or release_date(resp.get("release_date_stream"))
-            or release_date(resp.get("release_date"))
-        )
+        releasedate = availability_date(resp)
         date = releasedate or originaldate
         year = date[:4] if date is not None else "Unknown"
         qobuz_release_type = text(resp.get("release_type"))

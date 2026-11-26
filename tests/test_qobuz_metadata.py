@@ -164,10 +164,17 @@ def test_recent_catalog_roles():
 def test_single_and_album_downloads_share_release_tags(tmp_path):
     resp = copy.deepcopy(BASE)
     resp["album"].update(
+        composer={"name": "Album Composer"},
         release_type="bestof",
         release_date_download="2024-07-12",
         release_date_stream="2024-07-19",
         release_date_original="1977-09-01",
+    )
+    resp.update(
+        release_date_download="2024-08-03",
+        release_date_stream="2024-08-10",
+        release_date_original="1977-10-01",
+        performers="Track Composer, Composer",
     )
     album = AlbumMetadata.from_album_resp(
         resp["album"] | {"tracks": {"items": [resp]}}, "qobuz"
@@ -186,6 +193,10 @@ def test_single_and_album_downloads_share_release_tags(tmp_path):
     assert audio["date"] == audio["releasedate"] == ["2024-07-12"]
     assert audio["year"] == ["2024"]
     assert audio["originaldate"] == ["1977-09-01"]
+    assert audio["qobuz_track_releasedate"] == ["2024-08-03"]
+    assert audio["qobuz_track_originaldate"] == ["1977-10-01"]
+    assert audio["albumcomposer"] == ["Album Composer"]
+    assert audio["composer"] == ["Track Composer"]
     assert audio["releasetype"] == ["compilation"]
     assert audio["qobuz_release_type"] == ["bestof"]
     assert audio["compilation"] == ["1"]
@@ -210,6 +221,36 @@ def test_single_and_album_downloads_share_release_tags(tmp_path):
     )
     assert "©day" not in mp4_without_date
     assert "----:com.apple.iTunes:RELEASEDATE" not in mp4_without_date
+
+
+def test_track_dates_are_only_tagged_when_valid_and_distinct():
+    resp = copy.deepcopy(BASE)
+    resp.update(
+        release_date_download="2023-02-29",
+        release_date_stream=resp["album"]["release_date_download"],
+        release_date_original=None,
+    )
+    tags = dict(Container.FLAC.get_tag_pairs(metadata(resp)))
+    assert "QOBUZ_TRACK_RELEASEDATE" not in tags
+    assert "QOBUZ_TRACK_ORIGINALDATE" not in tags
+
+    resp["release_date_stream"] = "2008-10-05"
+    tags = dict(Container.FLAC.get_tag_pairs(metadata(resp)))
+    assert tags["QOBUZ_TRACK_RELEASEDATE"] == "2008-10-05"
+
+
+def test_playlist_keeps_album_composer_as_source_metadata(tmp_path):
+    resp = copy.deepcopy(BASE)
+    resp["album"]["composer"] = {"name": "Album Composer"}
+    meta = metadata(resp)
+    path = tmp_path / "playlist.flac"
+    shutil.copyfile("tests/silence.flac", path)
+    asyncio.run(tag_file(str(path), meta, None, verify=True))
+    meta.album.use_qobuz_playlist_album("Playlist")
+    asyncio.run(tag_file(str(path), meta, None, verify=True))
+    audio = FLAC(path)
+    assert "albumcomposer" not in audio
+    assert audio["qobuz_source_albumcomposer"] == ["Album Composer"]
 
 
 def test_original_date_is_only_a_fallback_for_legacy_date_tags():
@@ -400,6 +441,23 @@ def test_line_break_delimits_a_credit_after_a_roleless_entry():
         "lyricist": ["Anthony Cruz"],
     }
     assert contributor_credits(raw.replace("\r", "")) == {}
+
+
+def test_inline_credit_list_recovers_roles_after_roleless_entries():
+    raw = (
+        "Lauryn Hill, MainArtist - Earl Robinson - Andrea Simmons - "
+        "Norman Gimble, Composer, Lyricist - Eddie Stockley - "
+        "Charles Fox, Composer, Lyricist - N/A - Spoken Words, Lyricist - "
+        "Unknown Band - Last Word, FeaturedArtist - "
+        "Tara Watkins - Comissioner Gordon, Mixing Engineer, Recording Engineer"
+    )
+    assert contributor_credits(raw) == {
+        "main": ["Lauryn Hill"],
+        "composer": ["Norman Gimble", "Charles Fox"],
+        "lyricist": ["Norman Gimble", "Charles Fox"],
+        "mixer": ["Comissioner Gordon"],
+        "engineer": ["Comissioner Gordon"],
+    }
 
 
 def test_structured_featured_precedence():
