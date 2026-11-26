@@ -27,6 +27,8 @@ quality = 3
 # After retrying the requested quality, optionally try other FLAC qualities.
 # "disabled": same quality only, "lower": step down, "higher": step up.
 quality_fallback = "disabled"
+# After the lossless attempts fail, explicitly allow a native MP3 download.
+allow_mp3_fallback = false
 # Save any PDF booklets Qobuz supplies in the album folder
 download_booklets = true
 # Decode and validate FLAC downloads before tagging/conversion. Fill missing MD5s

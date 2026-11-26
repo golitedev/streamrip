@@ -2,12 +2,13 @@ import asyncio
 import logging
 import os
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import aiohttp
 from mutagen import File, MutagenError
+from mutagen.mp3 import MP3
 
 from .. import converter
 from ..client import Client, Downloadable, QobuzClient
@@ -15,7 +16,7 @@ from ..client.qobuz import QobuzDownloadable, QobuzRenditionError
 from ..config import Config
 from ..db import Database
 from ..exceptions import NonStreamableError
-from ..filepath_utils import clean_filename
+from ..filepath_utils import FILENAME_MAX_BYTES, clean_filename, truncate_str
 from ..integrity import FlacIntegrityError, validate_flac
 from ..lyrics import Lyrics, write_sidecar
 from ..metadata import AlbumMetadata, Covers, TrackMetadata, tag_file
@@ -69,6 +70,7 @@ class Track(Media):
     download_path: str = ""
     is_single: bool = False
     lyrics_client: QobuzClient | None = None
+    _used_mp3_fallback: bool = field(init=False, default=False)
 
     async def preprocess(self):
         self._set_download_path()
@@ -99,17 +101,17 @@ class Track(Media):
             if self.is_single:
                 remove_title(self.meta.title)
 
-    def _verify_flac(self):
+    def _verify_flac(self, downloadable: Downloadable):
         return (
-            self.downloadable.source == "qobuz"
-            and self.downloadable.extension.lower() == "flac"
+            downloadable.source == "qobuz"
+            and downloadable.extension.lower() == "flac"
             and self.config.session.qobuz.verify_flac
         )
 
     async def download(self):
         initial = self.downloadable
         source = initial.source
-        if self._verify_flac() and not shutil.which("flac"):
+        if self._verify_flac(initial) and not shutil.which("flac"):
             self.db.set_failed(source, "track", self.meta.info.id)
             raise FlacIntegrityError(
                 "Qobuz FLAC validation requires the 'flac' executable"
@@ -124,9 +126,13 @@ class Track(Media):
                 attempts.extend(range(requested - 1, 1, -1))
             elif fallback == "higher":
                 attempts.extend(range(requested + 1, QobuzClient.max_quality + 1))
+            if self.config.session.qobuz.allow_mp3_fallback:
+                attempts.append(1)
 
         async with global_download_semaphore(self.config.session.downloads):
             for attempt, quality in enumerate(attempts):
+                candidate = None
+                mp3_fallback = requested is not None and requested >= 2 and quality == 1
                 try:
                     candidate = (
                         await qobuz.refresh(quality)
@@ -135,7 +141,9 @@ class Track(Media):
                         and (attempt or not qobuz.url)
                         else initial
                     )
-                    await self._download_once(candidate, retry=bool(attempt))
+                    await self._download_once(
+                        candidate, retry=bool(attempt), mp3_fallback=mp3_fallback
+                    )
                 except Exception as exc:
                     if attempt + 1 < len(attempts):
                         next_quality = attempts[attempt + 1]
@@ -151,6 +159,11 @@ class Track(Media):
                         and isinstance(exc, aiohttp.ClientResponseError)
                         else str(exc)
                     )
+                    if (
+                        isinstance(candidate, QobuzDownloadable)
+                        and candidate.format_id is not None
+                    ):
+                        reason = f"format {candidate.format_id}: {reason}"
                     if may_retry:
                         if qobuz is not None:
                             logger.warning(
@@ -176,6 +189,9 @@ class Track(Media):
                     raise
 
                 self.downloadable = candidate
+                self._used_mp3_fallback = mp3_fallback
+                if mp3_fallback:
+                    logger.warning("Using Qobuz MP3 fallback for %r", self.meta.title)
                 if isinstance(candidate, QobuzDownloadable):
                     self._log_qobuz_rendition(candidate, requested)
                 return
@@ -200,8 +216,10 @@ class Track(Media):
             getattr(info, "sample_rate", None),
         )
 
-    async def _download_once(self, downloadable: Downloadable, *, retry: bool):
-        target = Path(self.download_path)
+    async def _download_once(
+        self, downloadable: Downloadable, *, retry: bool, mp3_fallback: bool
+    ):
+        target = Path(self.download_path).with_suffix(f".{downloadable.extension}")
         with TemporaryDirectory(
             dir=target.parent, prefix=".streamrip-track-"
         ) as folder:
@@ -226,7 +244,7 @@ class Track(Media):
                 f"Track {self.meta.tracknumber}" + (" (retry)" if retry else ""),
             ) as callback:
                 await downloadable.download(str(part), callback)
-            if self._verify_flac():
+            if self._verify_flac(downloadable):
                 result = await validate_flac(
                     part,
                     expected_duration=self.meta.info.duration,
@@ -234,7 +252,17 @@ class Track(Media):
                 )
                 if result.repaired:
                     logger.info("Filled missing FLAC MD5: %s", self.meta.title)
+            if mp3_fallback:
+                audio = await asyncio.to_thread(MP3, part)
+                expected = self.meta.info.duration
+                if audio.info.length <= 0 or (
+                    expected and abs(audio.info.length - expected) > 3
+                ):
+                    raise MutagenError(
+                        "Qobuz MP3 fallback duration does not match the track"
+                    )
             part.replace(target)
+            self.download_path = str(target)
 
     async def postprocess(self, *, publish_to: Path | None = None):
         lyrics = await self._fetch_lyrics()
@@ -246,14 +274,14 @@ class Track(Media):
                 self.meta.lyrics = lyrics.text(prefer_synced)
             else:
                 exclude.append("lyrics")
-        if self.config.session.conversion.enabled:
+        if self.config.session.conversion.enabled and not self._used_mp3_fallback:
             await self._convert()
         await tag_file(
             self.download_path,
             self.meta,
             self.cover_path,
             exclude=exclude,
-            verify=self.config.session.conversion.enabled,
+            verify=self.config.session.conversion.enabled or self._used_mp3_fallback,
         )
         if publish_to is not None:
             staged = Path(self.download_path)
@@ -334,6 +362,13 @@ class Track(Media):
     def _set_download_path(self):
         c = self.config.session.filepaths
         formatter = c.track_format
+        extension = self.downloadable.extension
+        reserve = len(f".{extension}".encode())
+        conversion = self.config.session.conversion
+        if conversion.enabled:
+            reserve = max(
+                reserve, len(f".{converter.get(conversion.codec).container}".encode())
+            )
         track_path = clean_filename(
             self.meta.format_track_path(formatter),
             restrict=c.restrict_characters,
@@ -343,7 +378,7 @@ class Track(Media):
 
         self.download_path = os.path.join(
             self.folder,
-            f"{track_path}.{self.downloadable.extension}",
+            f"{truncate_str(track_path, FILENAME_MAX_BYTES - reserve)}.{extension}",
         )
 
 

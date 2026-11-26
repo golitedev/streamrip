@@ -279,10 +279,16 @@ class Album(Media):
         if (completed & reused) and (completed - reused):
             signatures = await asyncio.to_thread(_album_signatures, completed)
             if len(signatures) > 1:
+                hint = (
+                    " Use 'rip backfill' on the complete FLAC album to review updates."
+                    if all(Path(path).suffix.lower() == ".flac" for path in completed)
+                    else ""
+                )
                 logger.warning(
                     "Album %r contains reused and new tracks with different release tags. "
-                    "Music servers can split the album. Use 'rip backfill' on the complete FLAC album to review updates.",
+                    "Music servers can split the album.%s",
                     self.meta.album,
+                    hint,
                 )
 
     async def postprocess(self):

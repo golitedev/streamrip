@@ -2,6 +2,8 @@ import asyncio
 import copy
 import json
 import shutil
+import subprocess
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
@@ -163,6 +165,7 @@ def test_old_config_gets_validation_defaults_without_migration():
     assert old.qobuz.verify_flac is True
     assert old.qobuz.flac_validation_timeout == 1800
     assert old.qobuz.quality_fallback == "disabled"
+    assert old.qobuz.allow_mp3_fallback is False
 
 
 def test_invalid_quality_fallback_is_rejected():
@@ -308,6 +311,7 @@ async def test_qobuz_does_not_change_quality_for_disk_or_authentication_errors(
     track, qobuz_client, monkeypatch, http_status
 ):
     track.config.session.qobuz.quality_fallback = "lower"
+    track.config.session.qobuz.allow_mp3_fallback = True
     track.downloadable = await qobuz_client.get_downloadable(track.meta.info.id, 3)
     error = (
         OSError("disk full")
@@ -320,6 +324,106 @@ async def test_qobuz_does_not_change_quality_for_disk_or_authentication_errors(
     assert [c.args[1] for c in qobuz_client._request_file_url.await_args_list] == (
         [3] if http_status is None else [3, 3]
     )
+
+
+async def test_qobuz_fallback_publishes_native_mp3(
+    track, qobuz_client, monkeypatch, tmp_path
+):
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg executable is required to generate the MP3 fixture")
+    mp3 = tmp_path / "source.mp3"
+    await asyncio.to_thread(
+        subprocess.run,
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc",
+            "-t",
+            "1",
+            str(mp3),
+        ],
+        check=True,
+    )
+    track.meta.info.duration = 1
+    track.config.session.qobuz.allow_mp3_fallback = True
+    track.config.session.conversion.enabled = True
+    track.config.session.conversion.codec = "ALAC"
+    track.downloadable = await qobuz_client.get_downloadable(track.meta.info.id, 2)
+
+    async def transfer(downloadable, path, callback):
+        if downloadable.quality != 1:
+            raise aiohttp.ClientPayloadError("incomplete response")
+        await asyncio.to_thread(shutil.copyfile, mp3, path)
+
+    monkeypatch.setattr(QobuzDownloadable, "_download", transfer)
+    await track.rip()
+    assert [c.args[1] for c in qobuz_client._request_file_url.await_args_list] == [
+        2,
+        2,
+        1,
+    ]
+    published = Path(track.download_path)
+    assert published.suffix == ".mp3"
+    assert list(published.parent.iterdir()) == [published]
+    assert qobuz_file_ids(File(published)) == (
+        track.meta.album.qobuz_album_id,
+        track.meta.info.id,
+    )
+    track.db.set_downloaded.assert_called_once_with(track.meta.info.id)
+
+
+async def test_qobuz_payload_error_counts_bytes(qobuz_client, tmp_path):
+    async def chunks(_size):
+        yield b"f"
+        raise aiohttp.ClientPayloadError("truncated")
+
+    @asynccontextmanager
+    async def get(*args, **kwargs):
+        yield SimpleNamespace(
+            raise_for_status=lambda: None,
+            headers={},
+            content_length=93_083_268,
+            content=SimpleNamespace(iter_chunked=chunks),
+        )
+
+    download = await qobuz_client.get_downloadable("1", 2)
+    download.session = SimpleNamespace(get=get)
+    with pytest.raises(
+        aiohttp.ClientPayloadError, match="received 1 of 93083268 bytes"
+    ):
+        await download.download(str(tmp_path / "partial"), lambda _: None)
+
+
+async def test_qobuz_rejects_an_invalid_mp3_fallback(track, qobuz_client, monkeypatch):
+    track.config.session.qobuz.allow_mp3_fallback = True
+    track.downloadable = await qobuz_client.get_downloadable(track.meta.info.id, 2)
+
+    async def transfer(downloadable, path, callback):
+        await asyncio.to_thread(Path(path).write_bytes, b"a broken audio response")
+        if downloadable.quality != 1:
+            raise aiohttp.ClientPayloadError("incomplete response")
+
+    monkeypatch.setattr(QobuzDownloadable, "_download", transfer)
+    with pytest.raises(track_module.MutagenError):
+        await track.rip()
+    assert not list(Path(track.folder).iterdir())
+    track.db.set_downloaded.assert_not_called()
+
+
+async def test_multibyte_track_filename_reserves_space_for_suffix(track):
+    track.meta.title = "星" * 120
+    track.config.session.filepaths.truncate_to = 120
+    track.config.session.filepaths.track_format = "{title}"
+    await track.preprocess()
+    path = Path(track.download_path)
+    assert path.stem == "星" * 83
+    assert len(path.name.encode()) <= 255
+    await asyncio.to_thread(path.touch)
 
 
 async def test_invalid_first_download_can_retry_successfully(track):

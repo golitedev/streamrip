@@ -118,10 +118,30 @@ class BasicDownloadable(Downloadable):
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=60)
         async with self.session.get(self.url, timeout=timeout) as response:
             response.raise_for_status()
+            received = 0
             async with aiofiles.open(path, "wb") as output:
-                async for chunk in response.content.iter_chunked(131072):
-                    await output.write(chunk)
-                    callback(len(chunk))
+                try:
+                    async for chunk in response.content.iter_chunked(131072):
+                        await output.write(chunk)
+                        received += len(chunk)
+                        callback(len(chunk))
+                except aiohttp.ClientPayloadError as exc:
+                    if self.source != "qobuz":
+                        raise
+                    expected = response.content_length
+                    if (
+                        response.headers.get("Content-Encoding", "identity")
+                        != "identity"
+                    ):
+                        expected = None
+                    count = (
+                        f"{received} of {expected}"
+                        if expected is not None
+                        else str(received)
+                    )
+                    raise aiohttp.ClientPayloadError(
+                        f"Incomplete Qobuz response: received {count} bytes"
+                    ) from exc
 
 
 class DeezerDownloadable(Downloadable):

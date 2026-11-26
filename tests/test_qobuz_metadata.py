@@ -114,6 +114,7 @@ def test_dates(value, expected):
     "raw, release_type, compilation",
     [
         ("album", "album", None),
+        ("boxset", "album", None),
         ("single", "single", None),
         ("epmini", "ep", None),
         ("compilation", "compilation", "1"),
@@ -126,6 +127,23 @@ def test_qobuz_release_type_and_compilation(raw, release_type, compilation):
     album = AlbumMetadata.from_qobuz(BASE["album"] | {"release_type": raw})
     assert album.releasetype == release_type
     assert album.compilation == compilation
+    assert album.qobuz_release_type == raw
+
+
+def test_recent_catalog_roles():
+    assert contributor_credits(
+        "John Coltrane, Soprano Saxophone - Benny Andersson, Mellotron - "
+        "Neil Young, Harmony Vocals - Daniel Lanois, Duet Vocals - "
+        "Tryggvi Tryggvason, BalanceEngineer"
+    ) == {
+        "performer": [
+            "John Coltrane (Soprano Saxophone)",
+            "Benny Andersson (Mellotron)",
+            "Neil Young (Harmony Vocals)",
+            "Daniel Lanois (Duet Vocals)",
+        ],
+        "engineer": ["Tryggvi Tryggvason"],
+    }
 
 
 def test_single_and_album_downloads_share_release_tags(tmp_path):
@@ -154,6 +172,7 @@ def test_single_and_album_downloads_share_release_tags(tmp_path):
     assert audio["year"] == ["2024"]
     assert audio["originaldate"] == ["1977-09-01"]
     assert audio["releasetype"] == ["compilation"]
+    assert audio["qobuz_release_type"] == ["bestof"]
     assert audio["compilation"] == ["1"]
     assert audio["tracktotal"] == ["12"]
 

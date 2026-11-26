@@ -70,6 +70,7 @@ def test_backfill_command_is_dry_run_by_default_and_updates_only_selected_tags(
         audio = FLAC(path)
         assert audio["releasedate"] == ["1977-02-04"]
         assert audio["releasetype"] == ["album"]
+        assert audio["qobuz_release_type"] == ["album"]
         assert "compilation" not in audio
         assert audio["albumartist"] == ["My Album Credit"]
         assert audio["custom"] == ["my tag"]

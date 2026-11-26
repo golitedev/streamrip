@@ -38,6 +38,7 @@ ROLE_TAGS = {
     "mixer": ("mixer",),
     "mixingengineer": ("mixer",),
     "engineer": ("engineer",),
+    "balanceengineer": ("engineer",),
     "recordingengineer": ("engineer",),
     "liverecordingengineer": ("engineer",),
     "audiorestoration": ("engineer",),
@@ -108,6 +109,15 @@ ROLE_TAGS = {
     "engineermixer": ("engineer", "mixer"),
 }
 PERFORMER_ROLES = {
+    "basspedalskeyboards",
+    "duetvocals",
+    "harmonyvocals",
+    "mellotron",
+    "moogbass",
+    "sleighbells",
+    "sopranosaxophone",
+    "tomtomdrums",
+    "vibes",
     "performer",
     "associatedperformer",
     "vocals",

@@ -23,6 +23,7 @@ PHON_COPYRIGHT = "\u2117"
 COPYRIGHT = "\u00a9"
 QOBUZ_RELEASE_TYPES = {
     "album": "album",
+    "boxset": "album",
     "single": "single",
     "epmini": "ep",
     "ep": "ep",
@@ -74,6 +75,7 @@ class AlbumMetadata:
     releasetype: str | None = None
     qobuz_credit_names: list[str] = field(default_factory=list)
     qobuz_playlist_source: dict[str, str | list[str]] = field(default_factory=dict)
+    qobuz_release_type: str | None = None
 
     def use_qobuz_playlist_album(self, title: str) -> None:
         self.qobuz_playlist_source = {
@@ -145,9 +147,8 @@ class AlbumMetadata:
         )
         date = releasedate or originaldate
         year = date[:4] if date is not None else "Unknown"
-        releasetype = QOBUZ_RELEASE_TYPES.get(
-            (text(resp.get("release_type")) or "").casefold()
-        )
+        qobuz_release_type = text(resp.get("release_type"))
+        releasetype = QOBUZ_RELEASE_TYPES.get((qobuz_release_type or "").casefold())
 
         _copyright = resp.get("copyright", "")
 
@@ -240,6 +241,7 @@ class AlbumMetadata:
             releasedate=releasedate,
             releasetype=releasetype,
             qobuz_credit_names=credit_names,
+            qobuz_release_type=qobuz_release_type,
         )
 
     @classmethod

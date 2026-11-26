@@ -197,6 +197,12 @@ quality. Audio logs show the requested quality, the rendition Qobuz returned,
 and the downloaded audio properties. Streamrip verifies the fallback FLAC when
 `verify_flac` is enabled.
 
+Set `allow_mp3_fallback = true` under `[qobuz]` to try Qobuz quality 1 after
+retriable failures exhaust the configured lossless attempts. This defaults to
+`false`. A successful fallback is saved as a native `.mp3` even when conversion
+is enabled. Album folder templates with a format field can show `Mixed` when
+some tracks use MP3 and others use FLAC.
+
 Qobuz album reruns check the release ID and existing audio files before choosing
 a destination. A rerun downloads missing tracks and can finalize an album using
 the audio already on disk. An incomplete album reports its missing track IDs and
@@ -213,13 +219,17 @@ With `set_playlist_to_album` enabled, Qobuz playlist tracks share a Various
 Artists album credit. The original release dates, types, and album credits are
 stored in `QOBUZ_SOURCE_*` tags.
 
+Qobuz box sets use the standard album release type. `QOBUZ_RELEASE_TYPE` retains
+the source value, including `boxset`, on individual files.
+
 ### Backfill Qobuz FLAC tags
 
 Use `rip backfill "/path/to/album"` to preview updates for one complete Qobuz FLAC
 album, including disc subfolders. Streamrip matches each file to the release by
 its stored Qobuz album and track IDs. Add `--apply` to update `RELEASEDATE`,
-`RELEASETYPE`, `COMPILATION`, and missing track ReplayGain tags. Add
-`--album-artists` to also replace the album artist tags with Qobuz credits.
+`RELEASETYPE`, `QOBUZ_RELEASE_TYPE`, `COMPILATION`, and missing track ReplayGain
+tags. Add `--album-artists` to also replace the album artist tags with Qobuz
+credits.
 
 Streamrip stages and verifies the changed files before replacing them. It checks
 that their encoded audio is identical and preserves other tags, covers, and lyric

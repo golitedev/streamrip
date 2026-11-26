@@ -92,6 +92,8 @@ async def plan_backfill(client, album_id, files, *, album_artists=False):
     album_tags = {}
     if album.releasedate is not None:
         album_tags["releasedate"] = [album.releasedate]
+    if album.qobuz_release_type is not None:
+        album_tags["qobuz_release_type"] = [album.qobuz_release_type]
     if album.releasetype is not None:
         album_tags["releasetype"] = [album.releasetype]
         album_tags["compilation"] = [album.compilation] if album.compilation else None

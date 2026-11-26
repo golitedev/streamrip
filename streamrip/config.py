@@ -41,6 +41,7 @@ class QobuzConfig:
     verify_flac: bool = True
     flac_validation_timeout: int = 1800
     quality_fallback: str = "disabled"
+    allow_mp3_fallback: bool = False
     download_lyrics: bool = False
     lyrics_mode: str = "sidecar"
     lyrics_synced: bool = True
@@ -63,6 +64,7 @@ class QobuzConfig:
         }:
             raise ValueError("qobuz.lyrics_mode must be sidecar, embedded, or both")
         for name in (
+            "allow_mp3_fallback",
             "download_lyrics",
             "lyrics_synced",
             "lyrics_synced_only",
