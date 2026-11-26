@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -61,6 +62,25 @@ def _file_version(path: Path) -> tuple:
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"Expected a regular file: {path}")
     return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns
+
+
+def optional_file_version(path: Path) -> list[int] | None:
+    try:
+        return list(_file_version(path))
+    except FileNotFoundError:
+        return None
+
+
+def find_album_folders(root: Path) -> list[Path]:
+    albums = set()
+    for directory, subdirs, files in os.walk(root):
+        subdirs[:] = [name for name in subdirs if not name.startswith(".streamrip-")]
+        if any(Path(name).suffix.lower() in _AUDIO_SUFFIXES for name in files):
+            folder = Path(directory)
+            while folder != root and re.fullmatch(r"Disc\s+\d+", folder.name, re.I):
+                folder = folder.parent
+            albums.add(folder)
+    return sorted(albums)
 
 
 @dataclass(frozen=True)

@@ -97,7 +97,14 @@ def _with_downloaded_quality(meta: AlbumMetadata, paths) -> AlbumMetadata:
     return replace(meta, info=info)
 
 
-def plan_album_folder_rename(folder: Path, meta: AlbumMetadata, paths, config: Config):
+def plan_album_folder_rename(
+    folder: Path,
+    meta: AlbumMetadata,
+    paths,
+    config: Config,
+    *,
+    library_root: Path | None = None,
+):
     template = config.session.filepaths.folder_format
     fields = {name for _, name, _, _ in Formatter().parse(template)}
     if fields.intersection({"bit_depth", "sampling_rate", "format", "container"}):
@@ -108,6 +115,11 @@ def plan_album_folder_rename(folder: Path, meta: AlbumMetadata, paths, config: C
         raise ValueError(f"Unknown album folder template field: {error}") from None
     if relative.is_absolute() or not relative.parts or ".." in relative.parts:
         raise ValueError("Album folder template must produce a relative album path")
+
+    if library_root is not None:
+        if folder == library_root:
+            raise ValueError("Cannot rename the library root")
+        return library_root, library_root / relative
 
     downloads = config.session.downloads
     root = Path(downloads.folder).expanduser().resolve()

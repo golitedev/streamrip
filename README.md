@@ -262,6 +262,22 @@ Existing sidecars also gain the derived `qobuz_group_id`.
 Use `--booklets` to save missing PDFs included with the release. A dry run lists
 the proposed files, and `--apply` saves them in the final album folder.
 
+For a library, use a dedicated directory to save the recursive dry run.
+
+```bash
+rip backfill "/path/to/library" --recursive --output-dir "/path/to/backfill-run"
+rip backfill "/path/to/library" --recursive --output-dir "/path/to/backfill-run" --apply
+```
+
+Choose any optional tag, rename, sidecar, or booklet flags when creating the plan.
+The plan records the proposed changes and the files they were based on in
+`backfill-plan.jsonl`. Apply uses that file without logging in or fetching
+catalog metadata again. If requested, PDF downloads happen during apply using
+the saved public links. Apply skips albums whose files changed after planning and
+records the results in `backfill-results.jsonl`. Rerun the apply command to resume
+and skip already completed albums. Use a new output directory to create another
+preview.
+
 Streamrip stages and verifies the changed files before replacing them. It checks
 that their encoded audio is identical and preserves other tags, covers, and lyric
 sidecars. Rescan your music server after updating an album. Album resume warns

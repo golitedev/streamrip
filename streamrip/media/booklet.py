@@ -42,6 +42,12 @@ async def download_booklets(
     folder: str, booklets: list[dict], verify_ssl: bool
 ) -> list[Path]:
     pending_booklets = await asyncio.to_thread(missing_booklets, Path(folder), booklets)
+    return await download_booklet_files(pending_booklets, verify_ssl)
+
+
+async def download_booklet_files(
+    pending_booklets: dict[Path, str], verify_ssl: bool
+) -> list[Path]:
     if not pending_booklets:
         return []
 
@@ -49,9 +55,11 @@ async def download_booklets(
     # Use a separate session so API credentials stay off booklet requests.
     async with await Client.get_session(verify_ssl=verify_ssl) as session:
         for target, url in pending_booklets.items():
+            if await asyncio.to_thread(os.path.lexists, target):
+                continue
             try:
                 with TemporaryDirectory(
-                    dir=folder, prefix=".streamrip-booklet-"
+                    dir=target.parent, prefix=".streamrip-booklet-"
                 ) as tmp:
                     pending = Path(tmp) / target.name
                     await BasicDownloadable(session, url, "pdf").download(

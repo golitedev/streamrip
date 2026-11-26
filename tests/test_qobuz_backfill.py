@@ -329,6 +329,140 @@ def test_backfill_adds_extras_after_rename_and_only_fetches_missing_data(
     assert booklet_urls == ["https://example.test/missing.pdf"]
 
 
+def test_recursive_backfill_saves_preview_and_applies_unchanged_albums_offline(
+    release, monkeypatch
+):
+    folder, paths, client = release
+    root = folder.parent
+    good = folder.rename(root / "A")
+    stale = root / "B"
+    shutil.copytree(good, stale)
+    mixed = root / "Mixed"
+    shutil.copytree(good, mixed)
+    mismatched = FLAC(mixed / paths[0].name)
+    mismatched["qobuz_album_id"] = "another release"
+    mismatched.save()
+    good_file = good / paths[0].name
+    old_tags = good_file.read_bytes()
+    main = MagicMock()
+    main.__aenter__.return_value.get_logged_in_client = AsyncMock(return_value=client)
+    monkeypatch.setattr("streamrip.rip.cli.Main", lambda _: main)
+    runner = CliRunner()
+    output = root / "report"
+    command = [
+        "--config-path",
+        "tests/test_config.toml",
+        "backfill",
+        str(root),
+        "--recursive",
+        "--output-dir",
+        str(output),
+    ]
+    result = runner.invoke(rip, command)
+    assert result.exit_code == 0, result.output
+    assert "2 to update, 0 unchanged, 1 skipped" in result.output
+    assert "RELEASEDATE" not in result.output
+    assert good_file.read_bytes() == old_tags
+    plan = [
+        json.loads(line)
+        for line in (output / "backfill-plan.jsonl").read_text().splitlines()
+    ]
+    assert plan[1]["changes"][paths[0].name]["before"]["releasedate"] == ["1977"]
+    assert plan[1]["changes"][paths[0].name]["after"]["releasedate"] == ["1977-02-04"]
+    assert plan[3]["status"] == "skipped"
+
+    changed = FLAC(stale / paths[0].name)
+    changed["releasedate"] = "2000"
+    changed.save()
+    main.__aenter__.side_effect = AssertionError("Saved apply must not log in")
+    result = runner.invoke(rip, [*command, "--apply"])
+    assert result.exit_code == 1, result.output
+    assert "1 updated, 0 already applied" in result.output
+    assert FLAC(good_file)["releasedate"] == ["1977-02-04"]
+    assert FLAC(stale / paths[0].name)["releasedate"] == ["2000"]
+    receipts = [
+        json.loads(line)
+        for line in (output / "backfill-results.jsonl").read_text().splitlines()
+    ]
+    assert receipts[-1]["folder"] == "B"
+    assert "changed since it was planned" in receipts[-1]["message"]
+    result = runner.invoke(rip, [*command, "--apply"])
+    assert "0 updated, 1 already applied" in result.output
+
+
+def test_recursive_backfill_reuses_saved_sidecar_metadata_after_rename(
+    release, monkeypatch
+):
+    folder, _, client = release
+    root = folder.parent
+    raw_album = client.get_metadata.return_value
+    raw_album["goodies"] = [{"url": "https://example.test/booklet.pdf"}]
+    album_id = str(raw_album["id"])
+
+    async def get_metadata(item, kind):
+        if kind == "album":
+            return raw_album
+        return {
+            "id": int(item),
+            "album": {"id": album_id},
+            "performers": "Example, Violin",
+        }
+
+    client.get_metadata.side_effect = get_metadata
+    main = MagicMock()
+    main.__aenter__.return_value.get_logged_in_client = AsyncMock(return_value=client)
+    monkeypatch.setattr("streamrip.rip.cli.Main", lambda _: main)
+    downloads = []
+    booklet_available = False
+
+    async def download_pdf(downloadable, filename, callback):
+        downloads.append(downloadable.url)
+        if not booklet_available:
+            raise OSError("test download interruption")
+        await asyncio.to_thread(Path(filename).write_bytes, b"%PDF-1.4 test")
+
+    monkeypatch.setattr(
+        "streamrip.media.booklet.BasicDownloadable.download", download_pdf
+    )
+    config = tomlkit.parse(Path("tests/test_config.toml").read_text())
+    config["filepaths"]["folder_format"] = "{albumartist}/{id}"
+    config_path = root / "config.toml"
+    config_path.write_text(tomlkit.dumps(config))
+    output = root / "report"
+    target = root / "Fleetwood Mac" / album_id
+    runner = CliRunner()
+    command = [
+        "--config-path",
+        str(config_path),
+        "--no-db",
+        "backfill",
+        str(root),
+        "--recursive",
+        "--output-dir",
+        str(output),
+    ]
+    result = runner.invoke(
+        rip, [*command, "--metadata-json", "--booklets", "--rename-folder"]
+    )
+    assert result.exit_code == 0, result.output
+    assert not downloads
+    assert not target.exists()
+    assert not (folder / "qobuz-metadata.json").exists()
+    main.__aenter__.side_effect = AssertionError("Saved apply must not log in")
+    result = runner.invoke(rip, [*command, "--apply"])
+    assert result.exit_code == 1, result.output
+    assert "1 failed" in result.output
+    assert not folder.exists()
+    sidecar = json.loads((target / "qobuz-metadata.json").read_text())
+    assert set(sidecar["tracks"]) == {"101", "102"}
+    assert not (target / "booklet.pdf").exists()
+    booklet_available = True
+    result = runner.invoke(rip, [*command, "--apply"])
+    assert result.exit_code == 0, result.output
+    assert (target / "booklet.pdf").read_bytes() == b"%PDF-1.4 test"
+    assert downloads == ["https://example.test/booklet.pdf"] * 2
+
+
 async def test_backfill_rename_rolls_back_if_index_update_fails(release):
     folder, paths, client = release
     album_id, files = backfill.read_backfill_folder(folder)

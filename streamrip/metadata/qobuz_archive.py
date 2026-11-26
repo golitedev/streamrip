@@ -52,15 +52,15 @@ def _key(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", value.casefold())
 
 
-def _public_metadata(value):
+def public_metadata(value):
     if isinstance(value, dict):
         return {
-            key: _public_metadata(item)
+            key: public_metadata(item)
             for key, item in value.items()
             if _key(key) not in _PRIVATE_FIELDS
         }
     if isinstance(value, list):
-        return [_public_metadata(item) for item in value]
+        return [public_metadata(item) for item in value]
     if isinstance(value, str) and value.startswith(("https://", "http://")):
         try:
             url = urlsplit(value)
@@ -155,22 +155,28 @@ class QobuzMetadataArchive:
         return data.get("qobuz_group_id") == self.group_id
 
     def save(self, folder: Path):
-        document = {
-            "schema_version": 1,
-            "qobuz_group_id": self.group_id,
-            "album": self.album,
-            "tracks": {
-                track_id: self.tracks[track_id]
-                for track_id in self.expected_tracks
-                if track_id in self.tracks
-            },
-            "missing_track_ids": self.missing_track_ids,
-        }
-        with TemporaryDirectory(dir=folder, prefix=".streamrip-metadata-") as staging:
-            path = Path(staging) / FILENAME
-            with path.open("w", encoding="utf-8") as output:
-                json.dump(
-                    _public_metadata(document), output, ensure_ascii=False, indent=2
-                )
-                output.write("\n")
-            path.replace(folder / FILENAME)
+        write_archive(folder, self.document())
+
+    def document(self) -> dict:
+        return public_metadata(
+            {
+                "schema_version": 1,
+                "qobuz_group_id": self.group_id,
+                "album": self.album,
+                "tracks": {
+                    track_id: self.tracks[track_id]
+                    for track_id in self.expected_tracks
+                    if track_id in self.tracks
+                },
+                "missing_track_ids": self.missing_track_ids,
+            }
+        )
+
+
+def write_archive(folder: Path, document: dict):
+    with TemporaryDirectory(dir=folder, prefix=".streamrip-metadata-") as staging:
+        path = Path(staging) / FILENAME
+        with path.open("w", encoding="utf-8") as output:
+            json.dump(document, output, ensure_ascii=False, indent=2)
+            output.write("\n")
+        path.replace(folder / FILENAME)

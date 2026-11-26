@@ -33,6 +33,7 @@ from ..metadata.backfill import (
 )
 from ..metadata.qobuz_archive import FILENAME as QOBUZ_METADATA_FILENAME
 from ..utils.ssl_utils import get_aiohttp_connector_kwargs
+from .backfill_batch import apply_recursive_plan, save_recursive_plan
 from .main import Main
 
 
@@ -504,17 +505,58 @@ async def id(ctx, source, media_type, id):
     is_flag=True,
     help="Download missing Qobuz PDF booklets.",
 )
+@click.option("--recursive", is_flag=True, help="Plan or apply backfill for a library.")
+@click.option(
+    "--output-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    help="Store or read the recursive backfill plan and results here.",
+)
 @click.pass_context
 @coro
 async def backfill(
-    ctx, folder, apply, album_artists, rename_folder, metadata_json, booklets
+    ctx,
+    folder,
+    apply,
+    album_artists,
+    rename_folder,
+    metadata_json,
+    booklets,
+    recursive,
+    output_dir,
 ):
-    """Refresh tags for one complete Qobuz album containing FLAC or MP3."""
+    """Refresh Qobuz tags for an album or a library of FLAC and MP3 albums."""
     config = ctx.obj["config"]
     if config is None:
         raise click.ClickException("Streamrip configuration could not be loaded")
+    if recursive != (output_dir is not None):
+        raise click.UsageError("--recursive and --output-dir must be used together.")
     folder = await asyncio.to_thread(folder.resolve)
     try:
+        if recursive:
+            output_dir = await asyncio.to_thread(output_dir.resolve)
+            if apply:
+                if any((album_artists, rename_folder, metadata_json, booklets)):
+                    raise click.UsageError(
+                        "Set backfill options when creating the recursive plan."
+                    )
+                await apply_recursive_plan(folder, output_dir, config)
+            else:
+                config.session.database.downloads_enabled = False
+                config.session.database.failed_downloads_enabled = False
+                with config as cfg:
+                    async with Main(cfg) as main:
+                        client = await main.get_logged_in_client("qobuz")
+                        await save_recursive_plan(
+                            folder,
+                            output_dir,
+                            config,
+                            client,
+                            album_artists=album_artists,
+                            rename_folder=rename_folder,
+                            metadata_json=metadata_json,
+                            booklets=booklets,
+                        )
+            return
         album_id, files = await asyncio.to_thread(read_backfill_folder, folder)
         database = config.session.database
         index_path = database.downloads_path if database.downloads_enabled else None
