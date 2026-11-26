@@ -6,13 +6,19 @@ import shutil
 import aiohttp
 from PIL import Image
 
-from ..client import BasicDownloadable
+from ..client import BasicDownloadable, Client, QobuzClient
 from ..config import ArtworkConfig
 from ..metadata import Covers
 
 _artwork_tempdirs: set[str] = set()
 
 logger = logging.getLogger("streamrip")
+
+
+async def artwork_session(client: Client) -> aiohttp.ClientSession:
+    if isinstance(client, QobuzClient):
+        return await client.get_media_session()
+    return client.session
 
 
 def relocate_artwork_tempdir(source: str, target: str):

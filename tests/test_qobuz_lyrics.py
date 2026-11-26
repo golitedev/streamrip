@@ -278,6 +278,7 @@ async def test_sidecar_uses_final_converted_path(track, monkeypatch):
         self.download_path = str(Path(self.download_path).with_suffix(".m4a"))
 
     monkeypatch.setattr(Track, "_convert", convert)
+    monkeypatch.setattr("streamrip.media.track.tag_file", AsyncMock())
     track.config.session.conversion.enabled = True
     track.config.session.qobuz.lyrics_mode = "sidecar"
     await track.postprocess()
@@ -327,10 +328,22 @@ async def test_all_entrypoints_pass_lyrics_client(config, tmp_path, monkeypatch,
         pending = PendingSingle("123", client, config, db)
     else:
         pending = PendingPlaylistTrack(
-            "123", client, config, str(tmp_path), "Playlist", 1, db
+            "123",
+            client,
+            config,
+            str(tmp_path),
+            "Playlist",
+            100,
+            db,
+            playlist_total=150,
         )
     track = await pending.resolve()
     assert track is not None and track.lyrics_client is client
+    if kind == "playlist":
+        assert track.meta.tracknumber == 100
+        assert track.meta.album.tracktotal == 150
+        assert track.meta.discnumber == track.meta.album.disctotal == 1
+        assert track.meta.album.qobuz_album_id == str(resp["album"]["id"])
     client.get_metadata.assert_awaited_once_with("123", "track")
 
 

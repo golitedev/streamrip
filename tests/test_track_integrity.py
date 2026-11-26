@@ -8,15 +8,27 @@ from unittest.mock import AsyncMock, MagicMock, call
 
 import aiohttp
 import pytest
+from mutagen import File
 from mutagen.flac import FLAC
 
 from streamrip.client.qobuz import QobuzClient, QobuzDownloadable
 from streamrip.config import Config, ConfigData
+from streamrip.converter import ALAC
 from streamrip.db import Database, Downloads, Failed
 from streamrip.integrity import FlacIntegrityError
 from streamrip.media import track as track_module
 from streamrip.media.track import Track
 from streamrip.metadata import AlbumMetadata, TrackMetadata
+from streamrip.metadata.tagger import qobuz_file_ids
+
+
+def test_retry_classifier_accepts_timeouts_on_supported_python_versions():
+    assert track_module._retryable_qobuz_error(
+        asyncio.TimeoutError(), changes_quality=False
+    )
+    assert track_module._retryable_qobuz_error(
+        aiohttp.ServerTimeoutError("timed out"), changes_quality=False
+    )
 
 
 @pytest.fixture
@@ -72,9 +84,31 @@ async def test_track_validates_before_tagging_conversion_and_history(
     monkeypatch.setattr(Track, "_convert", AsyncMock(side_effect=convert))
     track.config.session.conversion.enabled = True
     await track.rip()
-    assert order == ["validate", "tag", "convert"]
+    assert order == ["validate", "convert", "tag"]
     track.db.set_downloaded.assert_called_once_with(track.meta.info.id)
     track.db.set_failed.assert_not_called()
+
+
+async def test_converter_publish_error_preserves_source(
+    tmp_path, make_flac, monkeypatch
+):
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg executable is required for conversion tests")
+    source, _, _ = make_flac()
+    original = source.read_bytes()
+    engine = ALAC(str(source), remove_source=True)
+    target = Path(engine.final_fn)
+    target.write_bytes(b"existing output")
+
+    def fail_replace(self, destination):
+        raise OSError("publish failed")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(OSError, match="publish failed"):
+        await engine.convert()
+    assert source.read_bytes() == original
+    assert target.read_bytes() == b"existing output"
+    assert not list(tmp_path.glob(".streamrip-convert-*"))
 
 
 async def test_invalid_duration_never_tags_or_marks_downloaded(track, monkeypatch):
@@ -144,6 +178,7 @@ def qobuz_client(track):
     client.logged_in = True
     client.secret = "test-secret"
     client.session = None
+    client.get_media_session = AsyncMock(return_value=None)
     count = 0
 
     async def file_url(item, quality, secret):
@@ -336,3 +371,66 @@ async def test_single_track_progress_is_removed_on_failure(track, monkeypatch):
         await track.rip()
     add.assert_called_once_with(track.meta.title)
     remove.assert_called_once_with(track.meta.title)
+
+
+async def test_tag_failure_preserves_existing_track_and_records_failure(
+    track, monkeypatch
+):
+    await track.preprocess()
+    target = Path(track.download_path)
+    target.write_bytes(b"existing audio")
+    monkeypatch.setattr(
+        track_module, "tag_file", AsyncMock(side_effect=OSError("tag write failed"))
+    )
+    with pytest.raises(OSError, match="tag write failed"):
+        await track.rip()
+    assert target.read_bytes() == b"existing audio"
+    assert list(target.parent.iterdir()) == [target]
+    track.db.set_downloaded.assert_not_called()
+    track.db.set_failed.assert_called_once_with("qobuz", "track", track.meta.info.id)
+
+
+@pytest.mark.parametrize(
+    "codec,extension",
+    [
+        ("ALAC", ".m4a"),
+        ("AAC", ".m4a"),
+        ("MP3", ".mp3"),
+        ("OGG", ".ogg"),
+        ("OPUS", ".opus"),
+    ],
+)
+async def test_converted_track_reopens_with_qobuz_tags(track, codec, extension):
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg executable is required for conversion tests")
+    track.config.session.conversion.enabled = True
+    track.config.session.conversion.codec = codec
+    await track.rip()
+    target = Path(track.download_path)
+    assert target.suffix == extension
+    assert list(target.parent.iterdir()) == [target]
+    audio = File(target)
+    assert qobuz_file_ids(audio) == (
+        track.meta.album.qobuz_album_id,
+        track.meta.info.id,
+    )
+    keys = {key.upper() for key in audio.tags.keys()}
+    assert any(key.endswith("REPLAYGAIN_TRACK_GAIN") for key in keys)
+    assert any(key.endswith("ISRC") or key == "TSRC" for key in keys)
+    composer_key, date_key = {
+        "ALAC": ("©wrt", "©day"),
+        "AAC": ("©wrt", "©day"),
+        "MP3": ("TCOM", "TDRC"),
+        "OGG": ("COMPOSER", "DATE"),
+        "OPUS": ("COMPOSER", "DATE"),
+    }[codec]
+
+    def first_tag(key):
+        value = audio.tags.get(key)
+        if isinstance(value, list):
+            value = value[0]
+        return str(value)
+
+    assert first_tag(composer_key) == track.meta.composer
+    assert first_tag(date_key) == track.meta.album.date
+    track.db.set_downloaded.assert_called_once_with(track.meta.info.id)

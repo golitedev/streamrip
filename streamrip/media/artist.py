@@ -9,7 +9,7 @@ from ..console import console
 from ..db import Database
 from ..exceptions import NonStreamableError
 from ..metadata import ArtistMetadata
-from .album import Album, PendingAlbum
+from .album import Album, PendingAlbum, rip_album_batches
 from .media import Media, Pending
 
 logger = logging.getLogger("streamrip")
@@ -51,14 +51,34 @@ class Artist(Media):
         This is used if the repeat filter is turned on, since we need the titles
         of all albums to remove repeated items.
         """
-        resolved_or_none: list[Album | None] = await asyncio.gather(
-            *[album.resolve() for album in self.albums]
+        results = await asyncio.gather(
+            *[album.resolve() for album in self.albums],
+            return_exceptions=True,
         )
-        resolved = [a for a in resolved_or_none if a is not None]
+        resolved: list[Album] = []
+        failures = 0
+        for result in results:
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+            if isinstance(result, Exception):
+                failures += 1
+                logger.error("Could not resolve album: %s", result)
+            elif result is not None:
+                resolved.append(result)
         filtered_albums = self._apply_filters(resolved, filters)
         batches = self.batch([a.rip() for a in filtered_albums], RESOLVE_CHUNK_SIZE)
-        for batch in batches:
-            await asyncio.gather(*batch)
+        download_error = None
+        try:
+            await rip_album_batches(batches)
+        except RuntimeError as error:
+            download_error = error
+        if failures or download_error is not None:
+            details = []
+            if failures:
+                details.append(f"{failures} album(s) could not be resolved")
+            if download_error is not None:
+                details.append(str(download_error))
+            raise RuntimeError("; ".join(details))
 
     async def _download_async(self, filters: QobuzDiscographyFilterConfig):
         async def _rip(item: PendingAlbum):
@@ -78,8 +98,7 @@ class Artist(Media):
             [_rip(album) for album in self.albums],
             RESOLVE_CHUNK_SIZE,
         )
-        for batch in batches:
-            await asyncio.gather(*batch)
+        await rip_album_batches(batches)
 
     def _apply_filters(
         self, albums: list[Album], filt: QobuzDiscographyFilterConfig

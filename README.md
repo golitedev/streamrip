@@ -83,8 +83,8 @@ The FLAC writer also embeds these fields when Qobuz supplies them:
   `qobuz_id`. The `{id}` album folder placeholder uses this public ID too.
 
 Existing ISRC support is retained, and a missing ISRC no longer prevents tagging
-a Qobuz track. The additional tag mappings above apply to FLAC; they do not add
-these new fields to MP3 or AAC output. No external metadata provider is queried.
+a Qobuz track. Streamrip writes Qobuz tags to FLAC and Ogg comments, native MP3 and
+MP4 fields where available, and custom fields for the remaining MP3 and MP4 tags.
 The existing `metadata.exclude` setting is now honored during tagging, including
 the added artist, contributor and ReplayGain fields. Exclusion names are case
 insensitive (for example, `description` or `REPLAYGAIN_TRACK_GAIN`). Exclusion
@@ -176,9 +176,10 @@ audio received; it is not a checksum obtained from Qobuz's original master.
 
 ## Qobuz quality fallback
 
-Streamrip retries a failed Qobuz transfer or FLAC validation at the requested
-quality with a fresh download URL. To allow other lossless qualities after
-that retry fails, set `quality_fallback` under `[qobuz]`:
+Streamrip retries a transient Qobuz URL lookup, transfer, or FLAC validation
+failure at the requested quality. Each attempt requests a fresh download URL.
+To allow other lossless qualities after that retry fails, set `quality_fallback`
+under `[qobuz]`:
 
 ```toml
 [qobuz]
@@ -192,9 +193,21 @@ quality_fallback = "lower"
   exceed the quality selected in the config or with `--quality`.
 
 Each alternate quality gets one attempt. MP3 downloads retry at the requested
-quality. A fallback keeps the same Qobuz track and logs the requested and
-successful quality settings. Streamrip verifies the fallback FLAC when
+quality. Audio logs show the requested quality, the rendition Qobuz returned,
+and the downloaded audio properties. Streamrip verifies the fallback FLAC when
 `verify_flac` is enabled.
+
+Qobuz album reruns check the release ID and existing audio files before choosing
+a destination. A rerun downloads missing tracks and can finalize an album using
+the audio already on disk. An incomplete album reports its missing track IDs and
+the CLI exits with an error after processing the request. Folder templates that
+include format or quality describe the final output after conversion.
+
+Streamrip converts and tags audio in a temporary directory beside the destination.
+It reads back converted tags before publishing the file and records a successful
+download after publication. When playlist numbering is enabled, tracks use the
+playlist's positions and total. The original Qobuz release ID remains available
+in the tags.
 
 ## Installation
 

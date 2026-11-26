@@ -39,6 +39,10 @@ class Client(ABC):
     async def get_downloadable(self, item: str, quality: int) -> Downloadable:
         raise NotImplementedError
 
+    async def close(self):
+        if (session := getattr(self, "session", None)) is not None:
+            await session.close()
+
     @staticmethod
     def get_rate_limiter(
         requests_per_min: int,

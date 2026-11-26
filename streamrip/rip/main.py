@@ -47,6 +47,7 @@ class Main:
         # input URL -> (URL) -> (Pending) -> (Media) -> (Downloadable) -> audio file
         self.pending: list[Pending] = []
         self.media: list[Media] = []
+        self.resolution_failures = 0
         self.config = config
         self.clients: dict[str, Client] = {
             "qobuz": QobuzClient(config),
@@ -156,30 +157,36 @@ class Main:
         """Resolve all currently pending items."""
         with console.status("Resolving URLs...", spinner="dots"):
             coros = [p.resolve() for p in self.pending]
-            new_media: list[Media] = [
-                m for m in await asyncio.gather(*coros) if m is not None
-            ]
-
-        self.media.extend(new_media)
+            for result in await asyncio.gather(*coros, return_exceptions=True):
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+                if isinstance(result, Exception):
+                    self.resolution_failures += 1
+                    logger.error("Could not resolve media: %s", result)
+                elif result is not None:
+                    self.media.append(result)
         self.pending.clear()
 
-    async def rip(self):
+    async def rip(self) -> int:
         """Download all resolved items."""
         results = await asyncio.gather(
             *[item.rip() for item in self.media], return_exceptions=True
         )
 
-        failed_items = 0
+        failed_items = self.resolution_failures
         for result in results:
+            if isinstance(result, asyncio.CancelledError):
+                raise result
             if isinstance(result, Exception):
                 logger.error(f"Error processing media item: {result}")
                 failed_items += 1
 
         if failed_items > 0:
-            total_items = len(self.media)
+            total_items = len(self.media) + self.resolution_failures
             logger.info(
                 f"Download completed with {failed_items} failed items out of {total_items} total items."
             )
+        return failed_items
 
     async def search_interactive(self, source: str, media_type: str, query: str):
         client = await self.get_logged_in_client(source)
@@ -295,8 +302,7 @@ class Main:
     async def __aexit__(self, *_):
         # Ensure all client sessions are closed
         for client in self.clients.values():
-            if hasattr(client, "session"):
-                await client.session.close()
+            await client.close()
 
         # close global progress bar manager
         clear_progress()

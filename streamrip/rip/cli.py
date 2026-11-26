@@ -190,7 +190,7 @@ async def url(ctx, urls):
             async with Main(cfg) as main:
                 await main.add_all(urls)
                 await main.resolve()
-                await main.rip()
+                failed = await main.rip()
 
             if version_coro is not None:
                 latest_version, notes = await version_coro
@@ -202,6 +202,10 @@ async def url(ctx, urls):
                     )
 
                     console.print(Markdown(notes))
+            if failed:
+                raise click.ClickException(
+                    f"{failed} download item(s) failed or were incomplete"
+                )
 
     except aiohttp.ClientConnectorCertificateError as e:
         from ..utils.ssl_utils import print_ssl_error_help
@@ -256,7 +260,10 @@ async def file(ctx, path):
                     await main.add_all(items)
 
                 await main.resolve()
-                await main.rip()
+                if await main.rip():
+                    raise click.ClickException(
+                        "One or more download items failed or were incomplete"
+                    )
     except aiohttp.ClientConnectorCertificateError as e:
         from ..utils.ssl_utils import print_ssl_error_help
 
@@ -407,7 +414,10 @@ async def search(ctx, first, output_file, num_results, source, media_type, query
             else:
                 await main.search_interactive(source, media_type, query)
             await main.resolve()
-            await main.rip()
+            if await main.rip():
+                raise click.ClickException(
+                    "One or more download items failed or were incomplete"
+                )
 
 
 @rip.command()
@@ -430,7 +440,10 @@ async def lastfm(ctx, source, fallback_source, url):
     with config as cfg:
         async with Main(cfg) as main:
             await main.resolve_lastfm(url)
-            await main.rip()
+            if await main.rip():
+                raise click.ClickException(
+                    "One or more download items failed or were incomplete"
+                )
 
 
 @rip.command()
@@ -445,7 +458,10 @@ async def id(ctx, source, media_type, id):
         async with Main(cfg) as main:
             await main.add_by_id(source, media_type, id)
             await main.resolve()
-            await main.rip()
+            if await main.rip():
+                raise click.ClickException(
+                    "One or more download items failed or were incomplete"
+                )
 
 
 async def latest_streamrip_version(verify_ssl: bool = True) -> tuple[str, str | None]:

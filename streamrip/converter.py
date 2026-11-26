@@ -4,7 +4,8 @@ import asyncio
 import logging
 import os
 import shutil
-from tempfile import gettempdir
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Final, Optional
 
 from .exceptions import ConversionError
@@ -55,7 +56,6 @@ class Converter:
 
         self.filename = filename
         self.final_fn = f"{os.path.splitext(filename)[0]}.{self.container}"
-        self.tempfile = os.path.join(gettempdir(), os.path.basename(self.final_fn))
         self.remove_source = remove_source
         self.sampling_rate = sampling_rate
         self.bit_depth = bit_depth
@@ -81,33 +81,43 @@ class Converter:
         if custom_fn:
             self.final_fn = custom_fn
 
-        self.command = self._gen_command()
-        logger.debug("Generated conversion command: %s", self.command)
+        target = Path(self.final_fn)
+        with TemporaryDirectory(
+            dir=target.parent, prefix=".streamrip-convert-"
+        ) as temp:
+            staged = Path(temp) / f"audio.{self.container}"
+            command = self._gen_command(str(staged))
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                _, err = await process.communicate()
+            except asyncio.CancelledError:
+                if process.returncode is None:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                await process.communicate()
+                raise
+            if process.returncode != 0 or not staged.is_file():
+                raise ConversionError(f"FFmpeg output: {err.decode(errors='replace')}")
+            same_file = Path(self.filename).resolve() == target.resolve()
+            staged.replace(target)
+            if self.remove_source and not same_file:
+                Path(self.filename).unlink()
 
-        process = await asyncio.create_subprocess_exec(
-            *self.command,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        out, err = await process.communicate()
-        if process.returncode == 0 and os.path.isfile(self.tempfile):
-            if self.remove_source:
-                os.remove(self.filename)
-                logger.debug("Source removed: %s", self.filename)
-
-            shutil.move(self.tempfile, self.final_fn)
-            logger.debug("Moved: %s -> %s", self.tempfile, self.final_fn)
-        else:
-            raise ConversionError(f"FFmpeg output:\n{out, err}")
-
-    def _gen_command(self):
+    def _gen_command(self, output: str):
         command = [
             "ffmpeg",
+            "-nostdin",
             "-i",
             self.filename,
         ]
 
         if logger.getEffectiveLevel() != logging.DEBUG:
-            command.extend(("-loglevel", "panic"))
+            command.extend(("-loglevel", "error"))
 
         command.extend(("-c:a", self.codec_lib))
 
@@ -116,6 +126,8 @@ class Converter:
 
         if self.copy_art:
             command.extend(["-c:v", "copy"])
+        else:
+            command.append("-vn")
 
         if self.ffmpeg_arg:
             command.extend(self.ffmpeg_arg.split())
@@ -151,7 +163,7 @@ class Converter:
                 command.extend(["-af", f"aformat={aformat_params}"])
 
         # automatically overwrite
-        command.extend(["-y", self.tempfile])
+        command.extend(["-y", output])
 
         logger.debug(command)
 
@@ -261,7 +273,7 @@ class OPUS(Converter):
 
 
 class AAC(Converter):
-    """Class for libfdk_aac converter.
+    """Class for FFmpeg's AAC encoder.
 
     Default ffmpeg_arg: `-b:a 256k`.
 
@@ -270,7 +282,7 @@ class AAC(Converter):
     """
 
     codec_name = "aac"
-    codec_lib = "libfdk_aac"
+    codec_lib = "aac"
     container = "m4a"
     default_ffmpeg_arg = "-b:a 256k"
 

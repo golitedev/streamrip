@@ -1,9 +1,11 @@
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from streamrip.media.album import Album
+from streamrip.media.artist import Artist
 from streamrip.media.playlist import Playlist
 
 
@@ -71,6 +73,29 @@ class TestErrorHandling:
         mock_track_failure.resolve.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_artist_discography_continues_after_album_resolve_failure(self):
+        """One unavailable album must not abort the rest of a discography."""
+        good_album = MagicMock()
+        good_album.rip = AsyncMock()
+        pending_bad = MagicMock()
+        pending_bad.resolve = AsyncMock(side_effect=RuntimeError("bad album"))
+        pending_good = MagicMock()
+        pending_good.resolve = AsyncMock(return_value=good_album)
+        artist = Artist("Artist", [pending_bad, pending_good], MagicMock(), MagicMock())
+        filters = SimpleNamespace(
+            repeats=False,
+            extras=False,
+            features=False,
+            non_studio_albums=False,
+            non_remaster=False,
+        )
+
+        with pytest.raises(RuntimeError, match="1 album"):
+            await artist._resolve_then_download(filters)
+
+        good_album.rip.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_main_rip_handles_failed_media(self):
         """Test that the Main.rip method handles failed media items."""
         from streamrip.rip.main import Main
@@ -99,7 +124,7 @@ class TestErrorHandling:
 
             main.media = [mock_media_success, mock_media_failure]
 
-            await main.rip()
+            assert await main.rip() == 1
 
             mock_media_success.rip.assert_called_once()
             mock_media_failure.rip.assert_called_once()

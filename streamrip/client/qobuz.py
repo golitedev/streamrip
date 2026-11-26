@@ -21,6 +21,7 @@ from ..exceptions import (
     NonStreamableError,
 )
 from ..lyrics import Lyrics, parse_qobuz_lyrics
+from ..metadata.util import safe_get
 from .client import Client
 from .downloadable import BasicDownloadable
 
@@ -145,14 +146,30 @@ class QobuzSpoofer:
 
 
 class QobuzDownloadable(BasicDownloadable):
-    def __init__(self, client: QobuzClient, item: str, quality: int, url: str):
-        super().__init__(client.session, url, "flac" if quality > 1 else "mp3", "qobuz")
+    def __init__(
+        self, client: QobuzClient, item: str, quality: int, rendition=None, session=None
+    ):
+        rendition = rendition or {}
+        super().__init__(
+            session, rendition.get("url", ""), "flac" if quality > 1 else "mp3", "qobuz"
+        )
         self.client = client
         self.item = item
         self.quality = quality
+        self.format_id = rendition.get("format_id")
+        self.bit_depth = rendition.get("bit_depth")
+        self.sampling_rate = rendition.get("sampling_rate")
 
     async def refresh(self, quality: int) -> QobuzDownloadable:
         return await self.client.get_downloadable(self.item, quality)
+
+
+class QobuzRenditionError(NonStreamableError):
+    def __init__(self, quality: int, status: int, detail: str | None = None):
+        self.status = status
+        super().__init__(
+            detail or f"Qobuz quality {quality} URL request returned HTTP {status}"
+        )
 
 
 class QobuzClient(Client):
@@ -166,23 +183,42 @@ class QobuzClient(Client):
             config.session.downloads.requests_per_minute,
         )
         self.secret: Optional[str] = None
+        self._media_session: aiohttp.ClientSession | None = None
+
+    async def get_media_session(self) -> aiohttp.ClientSession:
+        if self._media_session is None or self._media_session.closed:
+            self._media_session = await self.get_session(
+                verify_ssl=self.config.session.downloads.verify_ssl
+            )
+        return self._media_session
+
+    async def close(self):
+        try:
+            await super().close()
+        finally:
+            if self._media_session is not None:
+                await self._media_session.close()
+                self._media_session = None
 
     async def login(self):
-        self.session = await self.get_session(
-            verify_ssl=self.config.session.downloads.verify_ssl
-        )
-        """User credentials require either a user token OR a user email & password.
-
-        A hash of the password is stored in self.config.qobuz.password_or_token.
-        This data as well as the app_id is passed to self._get_user_auth_token() to get
-        the actual credentials for the user.
-        """
         c = self.config.session.qobuz
         if not c.email_or_userid or not c.password_or_token:
             raise MissingCredentialsError
-
         assert not self.logged_in, "Already logged in"
+        self.session = await self.get_session(
+            verify_ssl=self.config.session.downloads.verify_ssl
+        )
+        try:
+            await self._login()
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            await self.session.close()
+            raise AuthenticationError("Qobuz login request failed") from None
+        except BaseException:
+            await self.session.close()
+            raise
 
+    async def _login(self):
+        c = self.config.session.qobuz
         if not c.app_id or not c.secrets:
             logger.info("App id/secrets not found, fetching")
             c.app_id, c.secrets = await self._get_app_id_and_secrets()
@@ -207,21 +243,21 @@ class QobuzClient(Client):
                 "app_id": str(c.app_id),
             }
 
-        logger.debug("Request params %s", params)
         status, resp = await self._api_request("user/login", params)
-        logger.debug("Login resp: %s", resp)
 
-        if status == 401:
-            raise AuthenticationError(f"Invalid credentials from params {params}")
-        elif status == 400:
-            raise InvalidAppIdError(f"Invalid app id from params {params}")
+        if status in {401, 403}:
+            raise AuthenticationError("Qobuz rejected the supplied credentials")
+        if status == 400:
+            raise InvalidAppIdError("Qobuz rejected the configured app ID")
+        if status != 200:
+            raise AuthenticationError(f"Qobuz login returned HTTP {status}")
 
-        logger.debug("Logged in to Qobuz")
-
-        if not resp["user"]["credential"]["parameters"]:
+        if not safe_get(resp, "user", "credential", "parameters"):
             raise IneligibleError("Free accounts are not eligible to download tracks.")
 
-        uat = resp["user_auth_token"]
+        uat = resp.get("user_auth_token")
+        if not uat:
+            raise AuthenticationError("Qobuz login returned no account token")
         self.session.headers.update({"X-User-Auth-Token": uat})
 
         self.secret = await self._get_valid_secret(c.secrets)
@@ -242,6 +278,7 @@ class QobuzClient(Client):
         }
 
         extras = {
+            "album": "track_ids",
             "artist": "albums",
             "playlist": "tracks",
             "label": "albums",
@@ -339,7 +376,7 @@ class QobuzClient(Client):
         if status in {401, 403}:
             raise AuthenticationError(f"Qobuz file URL request returned HTTP {status}")
         if status != 200:
-            raise RuntimeError(f"Qobuz file URL request returned HTTP {status}")
+            raise QobuzRenditionError(quality, status)
         stream_url = resp_json.get("url")
 
         if stream_url is None:
@@ -348,10 +385,23 @@ class QobuzClient(Client):
                 # Turn CamelCase code into a readable sentence
                 words = re.findall(r"([A-Z][a-z]+)", restrictions[0].get("code", ""))
                 if words:
-                    raise NonStreamableError(" ".join(words).capitalize() + ".")
-            raise NonStreamableError
+                    raise QobuzRenditionError(
+                        quality, status, " ".join(words).capitalize() + "."
+                    )
+            raise QobuzRenditionError(
+                quality, status, f"No download URL for Qobuz quality {quality}"
+            )
 
-        return QobuzDownloadable(self, item, quality, stream_url)
+        if quality >= 2 and (
+            resp_json.get("format_id") == 5
+            or resp_json.get("mime_type") == "audio/mpeg"
+        ):
+            raise QobuzRenditionError(
+                quality, status, "Qobuz returned MP3 for a FLAC request"
+            )
+        return QobuzDownloadable(
+            self, item, quality, resp_json, await self.get_media_session()
+        )
 
     async def _paginate(
         self,
@@ -428,7 +478,9 @@ class QobuzClient(Client):
         )
         working_secrets = [r for r in results if r is not None]
         if len(working_secrets) == 0:
-            raise InvalidAppSecretError(secrets)
+            raise InvalidAppSecretError(
+                "Qobuz rejected the configured app signing secrets"
+            )
 
         return working_secrets[0]
 
@@ -500,8 +552,20 @@ class QobuzClient(Client):
         url = f"{QOBUZ_BASE_URL}/{epoint}"
         logger.debug("Qobuz API request: %s", epoint)
         async with self.rate_limiter:
-            async with self.session.get(url, params=params) as response:
-                return response.status, await response.json()
+            async with self.session.get(
+                url,
+                params=params,
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as response:
+                try:
+                    return response.status, await response.json()
+                except (aiohttp.ContentTypeError, ValueError):
+                    if response.status != 200:
+                        return response.status, {"message": f"HTTP {response.status}"}
+                    raise aiohttp.ClientPayloadError(
+                        "Qobuz returned an invalid API response"
+                    ) from None
 
     @staticmethod
     def get_quality(quality: int):

@@ -4,9 +4,12 @@ from typing import Optional, Type, TypeVar
 
 
 def get_album_track_ids(source: str, resp) -> list[str]:
-    tracklist = resp["tracks"]
     if source == "qobuz":
-        tracklist = tracklist["items"]
+        if isinstance(resp.get("track_ids"), list) and resp["track_ids"]:
+            return resp["track_ids"]
+        tracklist = resp["tracks"]["items"]
+    else:
+        tracklist = resp["tracks"]
     return [track["id"] for track in tracklist]
 
 

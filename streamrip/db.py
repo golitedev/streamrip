@@ -1,5 +1,6 @@
 """Wrapper over a database that stores item IDs."""
 
+import json
 import logging
 import os
 import sqlite3
@@ -161,6 +162,41 @@ class Downloads(DatabaseBase):
     structure: Final[dict] = {
         "id": ["text", "unique"],
     }
+
+    def album_files(self, root: str, source: str, album_id: str):
+        with sqlite3.connect(self.path) as conn:
+            self._create_album_table(conn)
+            row = conn.execute(
+                "SELECT folder, tracks FROM album_files WHERE root=? AND source=? AND id=?",
+                (root, source, album_id),
+            ).fetchone()
+        return (row[0], json.loads(row[1])) if row else (None, {})
+
+    def record_album_files(
+        self, root: str, source: str, album_id: str, folder: str, files
+    ):
+        with sqlite3.connect(self.path) as conn:
+            self._create_album_table(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            previous = conn.execute(
+                "SELECT tracks FROM album_files WHERE root=? AND source=? AND id=? AND folder=?",
+                (root, source, album_id, folder),
+            ).fetchone()
+            if previous:
+                files = json.loads(previous[0]) | files
+            conn.execute(
+                "INSERT INTO album_files VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(root, source, id) DO UPDATE SET "
+                "folder=excluded.folder, tracks=excluded.tracks",
+                (root, source, album_id, folder, json.dumps(files)),
+            )
+
+    @staticmethod
+    def _create_album_table(conn):
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS album_files (root TEXT, source TEXT, id TEXT, "
+            "folder TEXT, tracks TEXT, PRIMARY KEY (root, source, id), UNIQUE(root, folder))"
+        )
 
 
 class Failed(DatabaseBase):

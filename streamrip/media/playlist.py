@@ -25,9 +25,9 @@ from ..metadata import (
     TrackMetadata,
 )
 from ..utils.ssl_utils import get_aiohttp_connector_kwargs
-from .artwork import download_artwork
+from .artwork import artwork_session, download_artwork
 from .media import Media, Pending
-from .track import Track
+from .track import Track, prepare_download
 
 logger = logging.getLogger("streamrip")
 
@@ -41,6 +41,7 @@ class PendingPlaylistTrack(Pending):
     playlist_name: str
     position: int
     db: Database
+    playlist_total: int | None = None
 
     async def resolve(self) -> Track | None:
         if self.db.downloaded(self.id):
@@ -70,6 +71,9 @@ class PendingPlaylistTrack(Pending):
         c = self.config.session.metadata
         if c.renumber_playlist_tracks:
             meta.tracknumber = self.position
+            if self.playlist_total is not None:
+                album.tracktotal = self.playlist_total
+            meta.discnumber = album.disctotal = 1
         if c.set_playlist_to_album:
             album.album = self.playlist_name
 
@@ -77,7 +81,7 @@ class PendingPlaylistTrack(Pending):
         try:
             embedded_cover_path, downloadable = await asyncio.gather(
                 self._download_cover(album.covers, self.folder),
-                self.client.get_downloadable(self.id, quality),
+                prepare_download(self.client, self.id, quality),
             )
         except NonStreamableError as e:
             logger.error(f"Error fetching download info for track {self.id}: {e}")
@@ -96,7 +100,7 @@ class PendingPlaylistTrack(Pending):
 
     async def _download_cover(self, covers: Covers, folder: str) -> str | None:
         embed_path, _ = await download_artwork(
-            self.client.session,
+            await artwork_session(self.client),
             folder,
             covers,
             self.config.session.artwork,
@@ -173,6 +177,7 @@ class PendingPlaylist(Pending):
         name = meta.name
         parent = self.config.session.downloads.folder
         folder = os.path.join(parent, clean_filepath(name))
+        track_ids = list(meta.ids())
         tracks = [
             PendingPlaylistTrack(
                 id,
@@ -182,8 +187,9 @@ class PendingPlaylist(Pending):
                 name,
                 position + 1,
                 self.db,
+                playlist_total=len(track_ids),
             )
-            for position, id in enumerate(meta.ids())
+            for position, id in enumerate(track_ids)
         ]
         return Playlist(name, self.config, self.client, tracks)
 
@@ -267,6 +273,7 @@ class PendingLastfmPlaylist(Pending):
                     playlist_title,
                     pos,
                     self.db,
+                    playlist_total=len(results),
                 ),
             )
 

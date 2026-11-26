@@ -8,11 +8,15 @@ from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import web
+from mutagen.flac import FLAC
 
 from streamrip.config import Config
+from streamrip.converter import ALAC
+from streamrip.db import Database, Downloads, Failed
 from streamrip.media.album import PendingAlbum
 from streamrip.media.artwork import remove_artwork_tempdirs
 from streamrip.media.booklet import download_booklets
+from streamrip.media.track import PendingTrack
 
 
 @pytest.fixture
@@ -84,6 +88,22 @@ def test_uses_highest_downloaded_track_and_moves_whole_folder(
     assert not (target / "__artwork").exists()
     assert len(list(target.rglob("*.flac"))) == len(formats)
     assert album.meta.info.sampling_rate == 192
+
+
+async def test_album_folder_names_the_converted_codec(album, make_flac):
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg executable is required for conversion tests")
+    album.config.session.filepaths.folder_format = "{albumartist} [{format}]"
+    path, _, _ = make_flac(bits=24, unset=False, sample_rate=96000)
+    staged = Path(album.folder) / "song.flac"
+    shutil.copyfile(path, staged)
+    output = ALAC(str(staged), remove_source=True)
+    await output.convert()
+    track = SimpleNamespace(download_path=output.final_fn, rip=AsyncMock())
+    album.tracks = [SimpleNamespace(resolve=AsyncMock(return_value=track))]
+    await album.rip()
+    assert Path(album.folder).name.endswith("[ALAC]")
+    assert (Path(album.folder) / "song.m4a").is_file()
 
 
 @pytest.mark.parametrize("skip_reason", ["partial", "collision"])
@@ -160,3 +180,71 @@ async def test_qobuz_booklets_follow_the_final_album_folder(album, make_flac, en
         assert (folder / "booklet.pdf").read_bytes() == b"existing"
     finally:
         await runner.cleanup()
+
+
+async def test_qobuz_resume_finishes_partial_album_and_finds_final_folder(
+    tmp_path, make_flac, monkeypatch
+):
+    response = json.loads(Path("tests/qobuz_album_resp.json").read_text())
+    response.update(maximum_bit_depth=24, maximum_sampling_rate=192, track_ids=[1, 2])
+    config = Config("tests/test_config.toml")
+    root = tmp_path / "library"
+    config.session.downloads.folder = str(root)
+    config.session.filepaths.folder_format = (
+        "{albumartist} [{format}] [{bit_depth}B-{sampling_rate}kHz]"
+    )
+    config.session.qobuz.download_booklets = False
+    db = Database(
+        Downloads(str(tmp_path / "downloads.db")), Failed(str(tmp_path / "failed.db"))
+    )
+    db.set_downloaded("2")  # Historical DB entry without a local file.
+    client = SimpleNamespace(
+        source="qobuz", session=None, get_metadata=AsyncMock(return_value=response)
+    )
+    source, _, _ = make_flac(bits=24, unset=False, sample_rate=96000)
+    failed = {"2"}
+    attempts = []
+
+    async def resolve(pending):
+        assert not pending.check_download_history
+        path = Path(pending.folder) / f"{pending.id}.flac"
+
+        async def rip():
+            attempts.append(pending.id)
+            if pending.id in failed:
+                raise OSError("truncated transfer")
+            shutil.copyfile(source, path)
+            audio = FLAC(path)
+            audio["QOBUZ_ALBUM_ID"] = str(response["id"])
+            audio["QOBUZ_TRACK_ID"] = pending.id
+            audio.save()
+
+        return SimpleNamespace(download_path=str(path), rip=rip)
+
+    async def artwork(session, folder, *args, **kwargs):
+        (Path(folder) / "cover.jpg").touch()
+        return None, None
+
+    monkeypatch.setattr(PendingTrack, "resolve", resolve)
+    monkeypatch.setattr("streamrip.media.album.download_artwork", artwork)
+    pending = PendingAlbum(str(response["id"]), client, config, db)
+    album = await pending.resolve()
+    with pytest.raises(RuntimeError, match=r"missing 1 of 2 tracks \(2\)"):
+        await album.rip()
+    assert Path(album.folder).name.endswith("24B-192kHz]")
+    assert attempts == ["1", "2"]
+
+    failed.clear()
+    album = await pending.resolve()
+    await album.rip()
+    assert attempts == ["1", "2", "2"]
+    final = Path(album.folder)
+    assert final.name.endswith("24B-96kHz]")
+    assert len(list(final.glob("*.flac"))) == 2
+
+    # A separate empty database still discovers legacy files by their tags.
+    legacy = Database(Downloads(str(tmp_path / "other.db")), db.failed)
+    rerun = await PendingAlbum(str(response["id"]), client, config, legacy).resolve()
+    await rerun.rip()
+    assert attempts == ["1", "2", "2"]
+    assert list(root.iterdir()) == [final]

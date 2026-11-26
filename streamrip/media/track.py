@@ -7,11 +7,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import aiohttp
-from mutagen import MutagenError
+from mutagen import File, MutagenError
 
 from .. import converter
 from ..client import Client, Downloadable, QobuzClient
-from ..client.qobuz import QobuzDownloadable
+from ..client.qobuz import QobuzDownloadable, QobuzRenditionError
 from ..config import Config
 from ..db import Database
 from ..exceptions import NonStreamableError
@@ -19,8 +19,9 @@ from ..filepath_utils import clean_filename
 from ..integrity import FlacIntegrityError, validate_flac
 from ..lyrics import Lyrics, write_sidecar
 from ..metadata import AlbumMetadata, Covers, TrackMetadata, tag_file
+from ..metadata.tagger import qobuz_file_ids
 from ..progress import add_title, get_progress_callback, remove_title
-from .artwork import download_artwork
+from .artwork import artwork_session, download_artwork
 from .media import Media, Pending
 from .semaphore import global_download_semaphore
 
@@ -28,7 +29,9 @@ logger = logging.getLogger("streamrip")
 
 
 def _retryable_qobuz_error(error: Exception, *, changes_quality: bool) -> bool:
-    if isinstance(error, aiohttp.ClientResponseError):
+    if isinstance(error, QobuzRenditionError) and error.status == 200:
+        return True
+    if isinstance(error, (aiohttp.ClientResponseError, QobuzRenditionError)):
         if error.status in {401, 403, 429}:
             return not changes_quality
         return error.status in {404, 408, 416} or 500 <= error.status < 600
@@ -39,11 +42,18 @@ def _retryable_qobuz_error(error: Exception, *, changes_quality: bool) -> bool:
         (
             aiohttp.ClientConnectionError,
             aiohttp.ClientPayloadError,
-            TimeoutError,
+            asyncio.TimeoutError,
             FlacIntegrityError,
             MutagenError,
         ),
     )
+
+
+async def prepare_download(client: Client, item: str, quality: int) -> Downloadable:
+    if isinstance(client, QobuzClient):
+        # Acquire signed URLs immediately before each transfer attempt.
+        return QobuzDownloadable(client, item, quality)
+    return await client.get_downloadable(item, quality)
 
 
 @dataclass(slots=True)
@@ -68,9 +78,23 @@ class Track(Media):
 
     async def rip(self):
         await self.preprocess()
+        destination = Path(self.download_path)
         try:
-            await self.download()
-            await self.postprocess()
+            with TemporaryDirectory(
+                dir=destination.parent, prefix=".streamrip-track-"
+            ) as stage:
+                self.download_path = str(Path(stage) / destination.name)
+                await self.download()
+                try:
+                    await self.postprocess(publish_to=destination)
+                except Exception:
+                    self.db.set_failed(
+                        self.downloadable.source, "track", self.meta.info.id
+                    )
+                    raise
+        except BaseException:
+            self.download_path = str(destination)
+            raise
         finally:
             if self.is_single:
                 remove_title(self.meta.title)
@@ -106,22 +130,17 @@ class Track(Media):
                 try:
                     candidate = (
                         await qobuz.refresh(quality)
-                        if qobuz is not None and quality is not None and attempt
+                        if qobuz is not None
+                        and quality is not None
+                        and (attempt or not qobuz.url)
                         else initial
                     )
                     await self._download_once(candidate, retry=bool(attempt))
                 except Exception as exc:
                     if attempt + 1 < len(attempts):
                         next_quality = attempts[attempt + 1]
-                        may_retry = (
-                            qobuz is None
-                            or _retryable_qobuz_error(
-                                exc, changes_quality=quality != next_quality
-                            )
-                            or (
-                                quality != requested
-                                and isinstance(exc, NonStreamableError)
-                            )
+                        may_retry = qobuz is None or _retryable_qobuz_error(
+                            exc, changes_quality=quality != next_quality
                         )
                     else:
                         may_retry = False
@@ -157,14 +176,29 @@ class Track(Media):
                     raise
 
                 self.downloadable = candidate
-                if quality != requested:
-                    logger.info(
-                        "Downloaded %r using Qobuz fallback quality %d (requested %d)",
-                        self.meta.title,
-                        quality,
-                        requested,
-                    )
+                if isinstance(candidate, QobuzDownloadable):
+                    self._log_qobuz_rendition(candidate, requested)
                 return
+
+    def _log_qobuz_rendition(self, candidate: QobuzDownloadable, requested: int):
+        try:
+            audio = File(self.download_path)
+        except (OSError, MutagenError):
+            audio = None
+        info = audio.info if audio is not None else None
+        logger.info(
+            "Qobuz transfer completed for %r (requested quality %d, attempted %d, format %s, "
+            "Qobuz rendition %s bit/%s kHz, downloaded %s %s bit/%s Hz)",
+            self.meta.title,
+            requested,
+            candidate.quality,
+            candidate.format_id,
+            candidate.bit_depth,
+            candidate.sampling_rate,
+            getattr(info, "codec", None) or candidate.extension.upper(),
+            getattr(info, "bits_per_sample", None),
+            getattr(info, "sample_rate", None),
+        )
 
     async def _download_once(self, downloadable: Downloadable, *, retry: bool):
         target = Path(self.download_path)
@@ -173,9 +207,22 @@ class Track(Media):
         ) as folder:
             part = Path(folder) / target.name
             progress_bars = self.config.session.cli.progress_bars
+            size = 0
+            if progress_bars:
+                try:
+                    size = await downloadable.size()
+                except (
+                    aiohttp.ClientError,
+                    asyncio.TimeoutError,
+                    TypeError,
+                    ValueError,
+                ):
+                    logger.debug(
+                        "Download size unavailable for track %s", self.meta.info.id
+                    )
             with get_progress_callback(
                 progress_bars,
-                await downloadable.size() if progress_bars else 0,
+                size,
                 f"Track {self.meta.tracknumber}" + (" (retry)" if retry else ""),
             ) as callback:
                 await downloadable.download(str(part), callback)
@@ -189,7 +236,7 @@ class Track(Media):
                     logger.info("Filled missing FLAC MD5: %s", self.meta.title)
             part.replace(target)
 
-    async def postprocess(self):
+    async def postprocess(self, *, publish_to: Path | None = None):
         lyrics = await self._fetch_lyrics()
         qobuz = self.config.session.qobuz
         prefer_synced = qobuz.lyrics_synced or qobuz.lyrics_synced_only
@@ -199,14 +246,34 @@ class Track(Media):
                 self.meta.lyrics = lyrics.text(prefer_synced)
             else:
                 exclude.append("lyrics")
+        if self.config.session.conversion.enabled:
+            await self._convert()
         await tag_file(
             self.download_path,
             self.meta,
             self.cover_path,
             exclude=exclude,
+            verify=self.config.session.conversion.enabled,
         )
-        if self.config.session.conversion.enabled:
-            await self._convert()
+        if publish_to is not None:
+            staged = Path(self.download_path)
+            target = publish_to.with_suffix(staged.suffix)
+            if self.meta.qobuz_track_id is not None and target.is_file():
+                try:
+                    current = File(target)
+                except MutagenError:
+                    current = None
+                if current is not None:
+                    album_id, track_id = qobuz_file_ids(current)
+                    if album_id not in (
+                        None,
+                        self.meta.album.qobuz_album_id,
+                    ) or track_id not in (None, self.meta.qobuz_track_id):
+                        raise FileExistsError(
+                            f"Destination contains a different Qobuz track: {target}"
+                        )
+            staged.replace(target)
+            self.download_path = str(target)
 
         if lyrics and qobuz.lyrics_mode in {"sidecar", "both"}:
             try:
@@ -257,6 +324,8 @@ class Track(Media):
             filename=self.download_path,
             sampling_rate=c.sampling_rate,
             bit_depth=c.bit_depth,
+            copy_art=self.cover_path is None
+            and engine_class.container not in {"ogg", "opus"},
             remove_source=True,  # always going to delete the old file
         )
         await engine.convert()
@@ -288,9 +357,10 @@ class PendingTrack(Pending):
     db: Database
     # cover_path is None <==> Artwork for this track doesn't exist in API
     cover_path: str | None
+    check_download_history: bool = True
 
     async def resolve(self) -> Track | None:
-        if self.db.downloaded(self.id):
+        if self.check_download_history and self.db.downloaded(self.id):
             logger.info(
                 f"Skipping track {self.id}. Marked as downloaded in the database.",
             )
@@ -316,7 +386,7 @@ class PendingTrack(Pending):
 
         quality = self.config.session.get_source(source).quality
         try:
-            downloadable = await self.client.get_downloadable(self.id, quality)
+            downloadable = await prepare_download(self.client, self.id, quality)
         except NonStreamableError as e:
             logger.error(
                 f"Error getting downloadable data for track {meta.tracknumber} [{self.id}]: {e}"
@@ -405,7 +475,7 @@ class PendingSingle(Pending):
 
         embedded_cover_path, downloadable = await asyncio.gather(
             self._download_cover(album.covers, folder),
-            self.client.get_downloadable(self.id, quality),
+            prepare_download(self.client, self.id, quality),
         )
         return Track(
             meta,
@@ -429,7 +499,7 @@ class PendingSingle(Pending):
 
     async def _download_cover(self, covers: Covers, folder: str) -> str | None:
         embed_path, _ = await download_artwork(
-            self.client.session,
+            await artwork_session(self.client),
             folder,
             covers,
             self.config.session.artwork,

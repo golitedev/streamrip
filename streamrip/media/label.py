@@ -1,4 +1,3 @@
-import asyncio
 import logging
 from dataclasses import dataclass
 
@@ -8,7 +7,7 @@ from ..client import Client
 from ..config import Config
 from ..db import Database
 from ..metadata import LabelMetadata
-from .album import PendingAlbum
+from .album import PendingAlbum, rip_album_batches
 from .media import Media, Pending
 
 logger = logging.getLogger("streamrip")
@@ -42,8 +41,7 @@ class Label(Media):
             [_resolve_download(album) for album in self.albums],
             album_resolve_chunk_size,
         )
-        for batch in batches:
-            await asyncio.gather(*batch)
+        await rip_album_batches(batches)
 
     async def postprocess(self):
         pass
