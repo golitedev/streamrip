@@ -463,6 +463,69 @@ def test_recursive_backfill_reuses_saved_sidecar_metadata_after_rename(
     assert downloads == ["https://example.test/booklet.pdf"] * 2
 
 
+def test_recursive_backfill_recovers_a_torn_results_line(release, monkeypatch):
+    folder, paths, client = release
+    output = folder.parent / "report"
+    main = MagicMock()
+    main.__aenter__.return_value.get_logged_in_client = AsyncMock(return_value=client)
+    monkeypatch.setattr("streamrip.rip.cli.Main", lambda _: main)
+    runner = CliRunner()
+    command = [
+        "--config-path",
+        "tests/test_config.toml",
+        "backfill",
+        str(folder.parent),
+        "--recursive",
+        "--output-dir",
+        str(output),
+    ]
+    assert runner.invoke(rip, command).exit_code == 0
+    assert runner.invoke(rip, [*command, "--apply"]).exit_code == 0
+    before = [path.read_bytes() for path in paths]
+    receipt = output / "backfill-results.jsonl"
+    with receipt.open("ab") as stream:
+        stream.write(b'{"folder":"interrupted","status')
+
+    result = runner.invoke(rip, [*command, "--apply"])
+    assert result.exit_code == 0, result.output
+    assert "1 already applied" in result.output
+    assert [path.read_bytes() for path in paths] == before
+    assert all(json.loads(line) for line in receipt.read_bytes().splitlines())
+
+
+def test_recursive_rename_rejects_target_inside_another_album(release, monkeypatch):
+    folder, _, client = release
+    root = folder.parent
+    shutil.copytree(folder, root / "Fleetwood Mac")
+    main = MagicMock()
+    main.__aenter__.return_value.get_logged_in_client = AsyncMock(return_value=client)
+    monkeypatch.setattr("streamrip.rip.cli.Main", lambda _: main)
+    config = tomlkit.parse(Path("tests/test_config.toml").read_text())
+    config["filepaths"]["folder_format"] = "{albumartist}/{id}"
+    config_path = root / "config.toml"
+    config_path.write_text(tomlkit.dumps(config))
+    output = root / "report"
+    command = [
+        "--config-path",
+        str(config_path),
+        "backfill",
+        str(root),
+        "--recursive",
+        "--output-dir",
+        str(output),
+        "--rename-folder",
+    ]
+    result = CliRunner().invoke(rip, command)
+    assert result.exit_code == 0, result.output
+    plan = [
+        json.loads(line)
+        for line in (output / "backfill-plan.jsonl").read_text().splitlines()
+    ][1:]
+    entry = next(row for row in plan if row["folder"] == folder.name)
+    assert entry["status"] == "skipped"
+    assert "inside another album folder" in entry["message"]
+
+
 async def test_backfill_rename_rolls_back_if_index_update_fails(release):
     folder, paths, client = release
     album_id, files = backfill.read_backfill_folder(folder)

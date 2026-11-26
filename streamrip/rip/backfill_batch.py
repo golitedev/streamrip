@@ -146,7 +146,9 @@ async def save_recursive_plan(
         folders = [folder for folder in folders if not folder.is_relative_to(output)]
     output.mkdir(parents=True, exist_ok=True)
     counts = Counter()
-    destinations = set()
+    album_folders = set(folders) - {root}
+    destinations: set[Path] = set()
+    destination_parents: set[Path] = set()
     with TemporaryDirectory(dir=output, prefix=".streamrip-plan-") as staging:
         staged = Path(staging) / PLAN_FILENAME
         with staged.open("w", encoding="utf-8") as stream:
@@ -168,15 +170,25 @@ async def save_recursive_plan(
                         )
                         target = record["rename_to"]
                         if target is not None:
+                            destination = root / target
                             if output.is_relative_to(folder):
                                 raise ValueError(
                                     "Album move would also move the plan directory"
                                 )
-                            if target in destinations:
+                            if album_folders.intersection(destination.parents):
                                 raise ValueError(
-                                    f"Multiple albums would move to {target}"
+                                    f"Rename would place the release inside another album folder: {target}"
                                 )
-                            destinations.add(target)
+                            if (
+                                destination in destinations
+                                or destination in destination_parents
+                                or destinations.intersection(destination.parents)
+                            ):
+                                raise ValueError(
+                                    f"Album rename destinations overlap at {target}"
+                                )
+                            destinations.add(destination)
+                            destination_parents.update(destination.parents)
                     except _CATALOG_ERRORS as error:
                         record = {"status": "failed", "message": str(error)}
                     except _RECORD_ERRORS as error:
@@ -201,14 +213,27 @@ async def save_recursive_plan(
     click.echo(f"Saved {path}")
 
 
-def _read_results(path: Path) -> dict:
-    if not path.exists():
-        return {}
+def _read_results(stream) -> dict:
     latest = {}
-    with path.open(encoding="utf-8") as stream:
-        for line in stream:
+    stream.seek(0)
+    while True:
+        offset = stream.tell()
+        line = stream.readline()
+        if not line:
+            break
+        complete = line.endswith(b"\n")
+        try:
             row = json.loads(line)
-            latest[row["folder"]] = row
+        except ValueError:
+            if complete:
+                raise
+            # An interrupted append can leave a partial JSON or UTF-8 record.
+            stream.truncate(offset)
+            break
+        latest[row["folder"]] = row
+        if not complete:
+            stream.write(b"\n")
+            stream.flush()
     return latest
 
 
@@ -303,7 +328,6 @@ async def _apply_album(root, config, row, checkpoint, log):
 async def apply_recursive_plan(root: Path, output: Path, config):
     path = output / PLAN_FILENAME
     results_path = output / RESULTS_FILENAME
-    results = _read_results(results_path)
     counts = Counter()
     with path.open(encoding="utf-8") as stream:
         header = json.loads(stream.readline())
@@ -311,7 +335,8 @@ async def apply_recursive_plan(root: Path, output: Path, config):
             raise ValueError(
                 "Saved backfill plan belongs to a different library or version"
             )
-        with results_path.open("a", encoding="utf-8") as receipts:
+        with results_path.open("a+b") as receipts:
+            results = _read_results(receipts)
             with click.progressbar(
                 stream, length=header["albums"], label="Applying saved plan"
             ) as rows:
@@ -327,7 +352,11 @@ async def apply_recursive_plan(root: Path, output: Path, config):
                         continue
 
                     def log(record):
-                        _write_line(receipts, {"folder": relative, **record})
+                        line = json.dumps(
+                            {"folder": relative, **record}, ensure_ascii=False
+                        )
+                        receipts.write(line.encode("utf-8") + b"\n")
+                        receipts.flush()
                         results[relative] = record
 
                     try:
