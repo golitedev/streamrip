@@ -24,12 +24,14 @@ from ..config import DEFAULT_CONFIG_PATH, Config, OutdatedConfigError, set_user_
 from ..console import console
 from ..exceptions import NonStreamableError
 from ..media.album import plan_album_folder_rename
+from ..media.booklet import download_booklets, missing_booklets
 from ..metadata.backfill import (
     apply_backfill,
     check_rename_destination,
     prepare_backfill,
     read_backfill_folder,
 )
+from ..metadata.qobuz_archive import FILENAME as QOBUZ_METADATA_FILENAME
 from ..utils.ssl_utils import get_aiohttp_connector_kwargs
 from .main import Main
 
@@ -480,7 +482,7 @@ async def id(ctx, source, media_type, id):
 @click.option(
     "--apply/--dry-run",
     default=False,
-    help="Write the planned tag updates. Defaults to a dry run.",
+    help="Apply the planned changes. Defaults to a dry run.",
 )
 @click.option(
     "--album-artists",
@@ -492,9 +494,21 @@ async def id(ctx, source, media_type, id):
     is_flag=True,
     help="Use the configured folder template and refresh the album artist tags.",
 )
+@click.option(
+    "--metadata-json",
+    is_flag=True,
+    help="Create or complete the Qobuz album metadata sidecar.",
+)
+@click.option(
+    "--booklets",
+    is_flag=True,
+    help="Download missing Qobuz PDF booklets.",
+)
 @click.pass_context
 @coro
-async def backfill(ctx, folder, apply, album_artists, rename_folder):
+async def backfill(
+    ctx, folder, apply, album_artists, rename_folder, metadata_json, booklets
+):
     """Refresh tags for one complete Qobuz album containing FLAC or MP3."""
     config = ctx.obj["config"]
     if config is None:
@@ -509,69 +523,112 @@ async def backfill(ctx, folder, apply, album_artists, rename_folder):
         with config as cfg:
             async with Main(cfg) as main:
                 client = await main.get_logged_in_client("qobuz")
-                album, changes = await prepare_backfill(
+                plan = await prepare_backfill(
                     client,
                     album_id,
                     files,
                     album_artists=album_artists or rename_folder,
+                    metadata_folder=folder if metadata_json else None,
                 )
-        target = None
-        update_index = None
-        if rename_folder:
-            root, target = await asyncio.to_thread(
-                plan_album_folder_rename,
-                folder,
-                album,
-                [file.path for file in files],
-                config,
-            )
-            await asyncio.to_thread(check_rename_destination, folder, target)
-            if target == folder:
-                click.echo("Album folder already matches the configured template.")
+                album, changes = plan.album, plan.changes
                 target = None
-            else:
-                click.echo(f"Album folder  {folder} → {target}")
-                if index_path is not None:
-
-                    def update_index():
-                        if root is None and not os.path.isfile(index_path):
-                            return
-                        db.Downloads(index_path).relocate_album_files(
-                            str(root) if root is not None else None,
-                            "qobuz",
-                            album_id,
-                            str(folder),
-                            str(target),
-                            {
-                                file.track_id: str(file.path.relative_to(folder))
-                                for file in files
-                            },
+                update_index = None
+                if rename_folder:
+                    root, target = await asyncio.to_thread(
+                        plan_album_folder_rename,
+                        folder,
+                        album,
+                        [file.path for file in files],
+                        config,
+                    )
+                    await asyncio.to_thread(check_rename_destination, folder, target)
+                    if target == folder:
+                        click.echo(
+                            "Album folder already matches the configured template."
                         )
+                        target = None
+                    else:
+                        click.echo(f"Album folder  {folder} → {target}")
+                        if index_path is not None:
 
-        click.echo(
-            f"Qobuz release {album_id}. {len(changes)} of {len(files)} tracks need updates."
-        )
-        for change in changes:
-            for key, value in change.tags.items():
-                old = json.dumps(change.file.tags.get(key), ensure_ascii=False)
-                new = json.dumps(value, ensure_ascii=False)
+                            def update_index():
+                                if root is None and not os.path.isfile(index_path):
+                                    return
+                                db.Downloads(index_path).relocate_album_files(
+                                    str(root) if root is not None else None,
+                                    "qobuz",
+                                    album_id,
+                                    str(folder),
+                                    str(target),
+                                    {
+                                        file.track_id: str(
+                                            file.path.relative_to(folder)
+                                        )
+                                        for file in files
+                                    },
+                                )
+
                 click.echo(
-                    f"{change.file.path.relative_to(folder)}  {key.upper()}  {old} → {new}"
+                    f"Qobuz release {album_id}. {len(changes)} of {len(files)} tracks need updates."
                 )
-        if apply:
-            await asyncio.to_thread(
-                apply_backfill,
-                folder,
-                files,
-                changes,
-                rename_to=target,
-                update_index=update_index,
-            )
-            click.echo(f"Updated {len(changes)} tracks.")
-            if target is not None:
-                click.echo(f"Moved album to {target}")
-        else:
-            click.echo("Dry run. Use --apply to write these updates.")
+                for change in changes:
+                    for key, value in change.tags.items():
+                        old = json.dumps(change.file.tags.get(key), ensure_ascii=False)
+                        new = json.dumps(value, ensure_ascii=False)
+                        click.echo(
+                            f"{change.file.path.relative_to(folder)}  {key.upper()}  {old} → {new}"
+                        )
+                destination = target or folder
+                archive = plan.metadata_to_save
+                if archive is not None:
+                    click.echo(
+                        f"Save {destination / QOBUZ_METADATA_FILENAME} "
+                        f"({len(archive.missing_track_ids)} missing track responses)."
+                    )
+                elif metadata_json:
+                    click.echo(
+                        f"{QOBUZ_METADATA_FILENAME} already contains all track responses."
+                    )
+                booklet_refs = (album.info.booklets or []) if booklets else []
+                if booklets:
+                    pending = await asyncio.to_thread(
+                        missing_booklets, folder, booklet_refs
+                    )
+                    for path in pending:
+                        click.echo(f"Download {destination / path.name}")
+                    if not pending:
+                        click.echo("No missing Qobuz booklets.")
+                if apply:
+                    await asyncio.to_thread(
+                        apply_backfill,
+                        folder,
+                        files,
+                        changes,
+                        rename_to=target,
+                        update_index=update_index,
+                    )
+                    click.echo(f"Updated {len(changes)} tracks.")
+                    if target is not None:
+                        click.echo(f"Moved album to {target}")
+                    if archive is not None:
+                        await asyncio.to_thread(archive.load_existing, destination)
+                        await archive.fetch_missing(client)
+                        await asyncio.to_thread(archive.save, destination)
+                        click.echo(f"Saved {destination / QOBUZ_METADATA_FILENAME}")
+                        if archive.missing_track_ids:
+                            click.echo(
+                                f"Track metadata unavailable for {', '.join(archive.missing_track_ids)}."
+                            )
+                    if booklet_refs:
+                        saved = await download_booklets(
+                            str(destination),
+                            booklet_refs,
+                            config.session.downloads.verify_ssl,
+                        )
+                        for path in saved:
+                            click.echo(f"Saved {path}")
+                else:
+                    click.echo("Dry run. Use --apply to make these changes.")
     except (
         OSError,
         ValueError,

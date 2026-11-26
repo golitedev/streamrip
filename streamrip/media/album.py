@@ -9,7 +9,6 @@ from pathlib import Path
 from string import Formatter
 from weakref import WeakValueDictionary
 
-import aiohttp
 import mutagen
 
 from .. import progress
@@ -20,12 +19,12 @@ from ..exceptions import NonStreamableError
 from ..filepath_utils import clean_filepath, disambiguated_name
 from ..integrity import FlacIntegrityError, file_identity, validate_flac
 from ..metadata import AlbumMetadata
+from ..metadata.qobuz_archive import QobuzMetadataArchive
 from ..metadata.tagger import qobuz_album_signature, qobuz_file_ids
 from ..metadata.util import get_album_track_ids
 from .artwork import artwork_session, download_artwork, relocate_artwork_tempdir
 from .booklet import download_booklets
 from .media import Media, Pending
-from .qobuz_metadata import QobuzMetadataArchive
 from .semaphore import global_download_semaphore
 from .track import PendingTrack
 
@@ -404,31 +403,7 @@ class Album(Media):
         await asyncio.to_thread(archive.load_existing, folder)
         # A resumed download can reuse audio that predates the metadata file.
         if self.qobuz_client is not None and self.existing_files:
-
-            async def fetch(track_id: str):
-                try:
-                    response = await self.qobuz_client.get_metadata(track_id, "track")
-                except (
-                    NonStreamableError,
-                    aiohttp.ClientError,
-                    asyncio.TimeoutError,
-                ) as error:
-                    logger.warning(
-                        "Could not archive Qobuz track %s (%s)",
-                        track_id,
-                        type(error).__name__,
-                    )
-                else:
-                    archive.record_track(track_id, response)
-
-            await asyncio.gather(
-                *(
-                    fetch(track_id)
-                    for track_id in archive.expected_tracks
-                    if track_id in self.existing_files
-                    and track_id not in archive.tracks
-                )
-            )
+            await archive.fetch_missing(self.qobuz_client, self.existing_files)
         await asyncio.to_thread(archive.save, folder)
 
     async def postprocess(self):

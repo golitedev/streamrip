@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
@@ -12,7 +13,7 @@ from ..client import BasicDownloadable, Client
 logger = logging.getLogger("streamrip")
 
 
-async def download_booklets(folder: str, booklets: list[dict], verify_ssl: bool):
+def missing_booklets(folder: Path, booklets: list[dict]) -> dict[Path, str]:
     urls: dict[str, None] = {}
     for booklet in booklets:
         if not isinstance(booklet, dict):
@@ -28,21 +29,31 @@ async def download_booklets(folder: str, booklets: list[dict], verify_ssl: bool)
                 urls[url] = None
                 break
 
-    if not urls:
-        return
+    pending = {}
+    for number, url in enumerate(urls, start=1):
+        filename = "booklet.pdf" if number == 1 else f"booklet-{number}.pdf"
+        target = folder / filename
+        if not os.path.lexists(target):
+            pending[target] = url
+    return pending
 
+
+async def download_booklets(
+    folder: str, booklets: list[dict], verify_ssl: bool
+) -> list[Path]:
+    pending_booklets = await asyncio.to_thread(missing_booklets, Path(folder), booklets)
+    if not pending_booklets:
+        return []
+
+    saved = []
     # Use a separate session so API credentials stay off booklet requests.
     async with await Client.get_session(verify_ssl=verify_ssl) as session:
-        for number, url in enumerate(urls, start=1):
-            filename = "booklet.pdf" if number == 1 else f"booklet-{number}.pdf"
-            target = Path(folder) / filename
-            if await asyncio.to_thread(target.exists):
-                continue
+        for target, url in pending_booklets.items():
             try:
                 with TemporaryDirectory(
                     dir=folder, prefix=".streamrip-booklet-"
                 ) as tmp:
-                    pending = Path(tmp) / filename
+                    pending = Path(tmp) / target.name
                     await BasicDownloadable(session, url, "pdf").download(
                         str(pending), lambda _: None
                     )
@@ -50,6 +61,7 @@ async def download_booklets(folder: str, booklets: list[dict], verify_ssl: bool)
                         if await file.read(5) != b"%PDF-":
                             raise ValueError("response is not a PDF")
                     await asyncio.to_thread(target.hardlink_to, pending)
+                    saved.append(target)
             except FileExistsError:
                 continue
             except aiohttp.ClientResponseError as error:
@@ -61,3 +73,4 @@ async def download_booklets(folder: str, booklets: list[dict], verify_ssl: bool)
                 aiohttp.ClientError,
             ) as error:
                 logger.warning("Could not save %s (%s)", target, type(error).__name__)
+    return saved

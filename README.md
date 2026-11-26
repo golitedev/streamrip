@@ -267,6 +267,11 @@ enabled. An occupied destination stops the operation. For a nested folder
 template, the album must be inside the configured Qobuz download root. Use the
 global `--folder` option to select a different library root.
 
+Use `--metadata-json` to create or complete `qobuz-metadata.json`. It uses saved
+track responses from the album's existing sidecar and requests only missing ones.
+Use `--booklets` to save missing PDFs included with the release. A dry run lists
+the proposed files, and `--apply` saves them in the final album folder.
+
 Streamrip stages and verifies the changed files before replacing them. It checks
 that their encoded audio is identical and preserves other tags, covers, and lyric
 sidecars. Rescan your music server after updating an album. Album resume warns

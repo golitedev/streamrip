@@ -19,9 +19,9 @@ from streamrip.integrity import validate_flac
 from streamrip.media.album import PendingAlbum, _find_qobuz_album_folder
 from streamrip.media.artwork import remove_artwork_tempdirs
 from streamrip.media.booklet import download_booklets
-from streamrip.media.qobuz_metadata import FILENAME
 from streamrip.media.track import PendingTrack, Track
 from streamrip.metadata import tag_file
+from streamrip.metadata.qobuz_archive import FILENAME
 
 
 @pytest.fixture

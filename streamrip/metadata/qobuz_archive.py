@@ -1,11 +1,19 @@
+import asyncio
 import json
+import logging
 import re
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qsl, urlsplit
 
-from ..metadata.util import safe_get
+import aiohttp
+
+from ..exceptions import NonStreamableError
+from .util import safe_get
+
+logger = logging.getLogger("streamrip")
 
 FILENAME = "qobuz-metadata.json"
 _PRIVATE_FIELDS = {
@@ -72,6 +80,13 @@ class QobuzMetadataArchive:
     album: dict
     expected_tracks: tuple[str, ...]
     tracks: dict[str, dict] = field(default_factory=dict)
+    _attempted: set[str] = field(default_factory=set, init=False, repr=False)
+
+    @property
+    def missing_track_ids(self) -> list[str]:
+        return [
+            track_id for track_id in self.expected_tracks if track_id not in self.tracks
+        ]
 
     def record_track(self, track_id: str, response: dict):
         if not isinstance(response, dict) or str(response.get("id")) != track_id:
@@ -80,7 +95,39 @@ class QobuzMetadataArchive:
         if release_id is None or str(release_id) == str(self.album["id"]):
             self.tracks[track_id] = response
 
-    def load_existing(self, folder: Path):
+    async def get_track(self, client, track_id: str):
+        if track_id in self.tracks:
+            return self.tracks[track_id]
+        self._attempted.add(track_id)
+        response = await client.get_metadata(track_id, "track")
+        self.record_track(track_id, response)
+        return response
+
+    async def fetch_missing(self, client, track_ids: Collection[str] | None = None):
+        async def fetch(track_id: str):
+            try:
+                await self.get_track(client, track_id)
+            except (
+                NonStreamableError,
+                aiohttp.ClientError,
+                asyncio.TimeoutError,
+            ) as error:
+                logger.warning(
+                    "Could not archive Qobuz track %s (%s)",
+                    track_id,
+                    type(error).__name__,
+                )
+
+        await asyncio.gather(
+            *(
+                fetch(track_id)
+                for track_id in self.missing_track_ids
+                if track_id not in self._attempted
+                and (track_ids is None or track_id in track_ids)
+            )
+        )
+
+    def load_existing(self, folder: Path) -> bool:
         path = folder / FILENAME
         if path.is_symlink():
             raise ValueError(f"Expected a regular metadata file: {path}")
@@ -88,7 +135,7 @@ class QobuzMetadataArchive:
             with path.open(encoding="utf-8") as source:
                 data = json.load(source)
         except FileNotFoundError:
-            return
+            return False
         if (
             safe_get(data, "schema_version") != 1
             or str(safe_get(data, "album", "id")) != str(self.album["id"])
@@ -100,6 +147,7 @@ class QobuzMetadataArchive:
                 response := data["tracks"].get(track_id), dict
             ):
                 self.record_track(track_id, response)
+        return True
 
     def save(self, folder: Path):
         document = {
@@ -110,11 +158,7 @@ class QobuzMetadataArchive:
                 for track_id in self.expected_tracks
                 if track_id in self.tracks
             },
-            "missing_track_ids": [
-                track_id
-                for track_id in self.expected_tracks
-                if track_id not in self.tracks
-            ],
+            "missing_track_ids": self.missing_track_ids,
         }
         with TemporaryDirectory(dir=folder, prefix=".streamrip-metadata-") as staging:
             path = Path(staging) / FILENAME

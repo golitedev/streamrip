@@ -1,5 +1,6 @@
 """Plan and apply tag updates to one complete Qobuz release."""
 
+import asyncio
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ from mutagen.mp3 import MP3
 from ..exceptions import NonStreamableError
 from .album import AlbumMetadata
 from .qobuz import replaygain_tags
+from .qobuz_archive import QobuzMetadataArchive
 from .tagger import CUSTOM_TAG_NAMES, MP3_KEY, qobuz_file_ids
 from .util import get_album_track_ids, safe_get
 
@@ -75,6 +77,13 @@ class BackfillChange:
     tags: dict[str, list[str] | None]
 
 
+@dataclass(frozen=True)
+class BackfillPlan:
+    album: AlbumMetadata
+    changes: list[BackfillChange]
+    metadata_to_save: QobuzMetadataArchive | None = None
+
+
 def read_backfill_folder(folder: Path) -> tuple[str, list[_AlbumFile]]:
     files = []
     album_id = None
@@ -109,17 +118,20 @@ def read_backfill_folder(folder: Path) -> tuple[str, list[_AlbumFile]]:
 
 
 async def plan_backfill(client, album_id, files, *, album_artists=False):
-    _, changes = await prepare_backfill(
-        client, album_id, files, album_artists=album_artists
-    )
-    return changes
+    plan = await prepare_backfill(client, album_id, files, album_artists=album_artists)
+    return plan.changes
 
 
-async def prepare_backfill(client, album_id, files, *, album_artists=False):
+async def prepare_backfill(
+    client, album_id, files, *, album_artists=False, metadata_folder: Path | None = None
+) -> BackfillPlan:
     response = await client.get_metadata(album_id, "album")
     if str(response.get("id")) != album_id:
         raise ValueError("Qobuz returned a different release ID")
-    expected = set(map(str, get_album_track_ids("qobuz", response)))
+    expected_tracks = tuple(
+        dict.fromkeys(map(str, get_album_track_ids("qobuz", response)))
+    )
+    expected = set(expected_tracks)
     observed = {file.track_id for file in files}
     if expected != observed or len(expected) != response.get(
         "tracks_count", len(expected)
@@ -131,6 +143,14 @@ async def prepare_backfill(client, album_id, files, *, album_artists=False):
         )
 
     album = AlbumMetadata.from_qobuz(response)
+    archive = None
+    metadata_to_save = None
+    if metadata_folder is not None:
+        archive = QobuzMetadataArchive(response, expected_tracks)
+        loaded = await asyncio.to_thread(archive.load_existing, metadata_folder)
+        if not loaded or archive.missing_track_ids:
+            metadata_to_save = archive
+
     album_tags = {}
     if album.releasedate is not None:
         album_tags["releasedate"] = [album.releasedate]
@@ -161,7 +181,11 @@ async def prepare_backfill(client, album_id, files, *, album_artists=False):
         gains = replaygain_tags(embedded.get(file.track_id, {}).get("audio_info"))
         if missing - gains.keys():
             try:
-                track = await client.get_metadata(file.track_id, "track")
+                track = (
+                    await client.get_metadata(file.track_id, "track")
+                    if archive is None
+                    else await archive.get_track(client, file.track_id)
+                )
             except NonStreamableError:
                 pass
             else:
@@ -179,7 +203,7 @@ async def prepare_backfill(client, album_id, files, *, album_artists=False):
         }
         if changes:
             plan.append(BackfillChange(file, changes))
-    return album, plan
+    return BackfillPlan(album, plan, metadata_to_save)
 
 
 def _flac_audio_start(source, path):

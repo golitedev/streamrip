@@ -15,6 +15,7 @@ from mutagen.id3 import COMM, TXXX
 from mutagen.mp3 import MP3
 
 from streamrip.db import Downloads
+from streamrip.exceptions import NonStreamableError
 from streamrip.metadata import AlbumMetadata, backfill
 from streamrip.rip.cli import rip
 
@@ -202,6 +203,113 @@ def test_backfill_rename_previews_and_updates_the_album_index(release, monkeypat
     assert [
         (new_folder / path).read_bytes() for path in indexed_paths.values()
     ] == before_move
+
+
+def test_backfill_adds_extras_after_rename_and_only_fetches_missing_data(
+    release, monkeypatch
+):
+    folder, paths, client = release
+    raw_album = client.get_metadata.return_value
+    raw_album["goodies"] = [
+        {"url": "https://example.test/existing.pdf"},
+        {"url": "https://example.test/missing.pdf"},
+        {"url": "https://example.test/missing.pdf"},
+    ]
+    album_id = str(raw_album["id"])
+    track_available = False
+
+    async def get_metadata(item, kind):
+        if kind == "album":
+            return raw_album
+        if item == "102" and not track_available:
+            raise NonStreamableError("temporarily unavailable")
+        return {
+            "id": int(item),
+            "album": {"id": album_id},
+            "performers": "Jean Dœ, Producer",
+            "audio_info": {"replaygain_track_peak": 0.5},
+        }
+
+    client.get_metadata.side_effect = get_metadata
+    main = MagicMock()
+    main.__aenter__.return_value.get_logged_in_client = AsyncMock(return_value=client)
+    monkeypatch.setattr("streamrip.rip.cli.Main", lambda _: main)
+    booklet_urls = []
+
+    async def download_pdf(downloadable, filename, callback):
+        booklet_urls.append(downloadable.url)
+        await asyncio.to_thread(Path(filename).write_bytes, b"%PDF-1.4 test")
+
+    monkeypatch.setattr(
+        "streamrip.media.booklet.BasicDownloadable.download", download_pdf
+    )
+    (folder / "booklet.pdf").write_bytes(b"existing booklet")
+    config = tomlkit.parse(Path("tests/test_config.toml").read_text())
+    config["filepaths"]["folder_format"] = "{albumartist} - {id}"
+    config["qobuz"]["download_booklets"] = False
+    config_path = folder.parent / "config.toml"
+    config_path.write_text(tomlkit.dumps(config))
+    target = folder.with_name(f"Fleetwood Mac - {album_id}")
+    runner = CliRunner()
+    command = ["--config-path", str(config_path), "--no-db", "backfill"]
+    extras = ["--metadata-json", "--booklets"]
+
+    result = runner.invoke(rip, [*command, str(folder), *extras, "--rename-folder"])
+    assert result.exit_code == 0, result.output
+    assert str(target / "qobuz-metadata.json") in result.output
+    assert str(target / "booklet-2.pdf") in result.output
+    assert [call.args for call in client.get_metadata.await_args_list] == [
+        (album_id, "album")
+    ]
+    assert not booklet_urls
+    assert not target.exists()
+    assert not (folder / "qobuz-metadata.json").exists()
+
+    # Reuse the dedicated response fetched by the ReplayGain tag planner.
+    del raw_album["tracks"]["items"][0]["audio_info"]["replaygain_track_peak"]
+    client.get_metadata.reset_mock()
+    result = runner.invoke(
+        rip, [*command, str(folder), *extras, "--rename-folder", "--apply"]
+    )
+    assert result.exit_code == 0, result.output
+    assert not folder.exists()
+    sidecar = target / "qobuz-metadata.json"
+    saved = json.loads(sidecar.read_text())
+    assert saved["album"]["id"] == raw_album["id"]
+    assert saved["tracks"]["101"]["performers"] == "Jean Dœ, Producer"
+    assert saved["missing_track_ids"] == ["102"]
+    assert [call.args for call in client.get_metadata.await_args_list] == [
+        (album_id, "album"),
+        ("101", "track"),
+        ("102", "track"),
+    ]
+    assert (target / "booklet.pdf").read_bytes() == b"existing booklet"
+    assert (target / "booklet-2.pdf").read_bytes() == b"%PDF-1.4 test"
+    assert booklet_urls == ["https://example.test/missing.pdf"]
+    assert all((target / path.relative_to(folder)).is_file() for path in paths)
+
+    track_available = True
+    client.get_metadata.reset_mock()
+    result = runner.invoke(rip, [*command, str(target), *extras, "--apply"])
+    assert result.exit_code == 0, result.output
+    completed = json.loads(sidecar.read_text())
+    assert completed["tracks"]["101"] == saved["tracks"]["101"]
+    assert set(completed["tracks"]) == {"101", "102"}
+    assert completed["missing_track_ids"] == []
+    assert [call.args for call in client.get_metadata.await_args_list] == [
+        (album_id, "album"),
+        ("102", "track"),
+    ]
+    assert booklet_urls == ["https://example.test/missing.pdf"]
+
+    client.get_metadata.reset_mock()
+    result = runner.invoke(rip, [*command, str(target), *extras, "--apply"])
+    assert result.exit_code == 0, result.output
+    assert "already contains all track responses" in result.output
+    assert [call.args for call in client.get_metadata.await_args_list] == [
+        (album_id, "album")
+    ]
+    assert booklet_urls == ["https://example.test/missing.pdf"]
 
 
 async def test_backfill_rename_rolls_back_if_index_update_fails(release):

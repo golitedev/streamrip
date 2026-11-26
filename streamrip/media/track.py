@@ -26,11 +26,11 @@ from ..filepath_utils import (
 from ..integrity import FlacIntegrityError, file_identity, validate_flac, validate_mp3
 from ..lyrics import Lyrics, write_sidecar
 from ..metadata import AlbumMetadata, Covers, TrackMetadata, tag_file
+from ..metadata.qobuz_archive import QobuzMetadataArchive
 from ..metadata.tagger import qobuz_file_ids
 from ..progress import add_title, get_progress_callback, remove_title
 from .artwork import artwork_session, download_artwork
 from .media import Media, Pending
-from .qobuz_metadata import QobuzMetadataArchive
 from .semaphore import global_download_semaphore
 
 logger = logging.getLogger("streamrip")
