@@ -1,18 +1,21 @@
 import asyncio
 import json
 import shutil
+import sqlite3
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import tomlkit
 from click.testing import CliRunner
 from mutagen.flac import FLAC, Picture
 from mutagen.id3 import COMM, TXXX
 from mutagen.mp3 import MP3
 
-from streamrip.metadata import backfill
+from streamrip.db import Downloads
+from streamrip.metadata import AlbumMetadata, backfill
 from streamrip.rip.cli import rip
 
 
@@ -107,6 +110,116 @@ async def test_backfill_rolls_back_published_files_and_rejects_incomplete_releas
     monkeypatch.setattr(backfill.os, "replace", fail_second_update)
     with pytest.raises(OSError, match="cannot publish second track"):
         backfill.apply_backfill(folder, files, changes)
+    assert [path.read_bytes() for path in paths] == before
+    assert not list(folder.glob(".streamrip-backfill-*"))
+
+
+def test_backfill_rename_previews_and_updates_the_album_index(release, monkeypatch):
+    folder, paths, client = release
+    root = folder.parent
+    main = MagicMock()
+    main.__aenter__.return_value.get_logged_in_client = AsyncMock(return_value=client)
+    monkeypatch.setattr("streamrip.rip.cli.Main", lambda _: main)
+    config = tomlkit.parse(Path("tests/test_config.toml").read_text())
+    config["downloads"]["folder"] = str(root)
+    config["downloads"]["source_subdirectories"] = False
+    config["database"]["downloads_enabled"] = True
+    config["database"]["downloads_path"] = str(root / "downloads.db")
+    config["filepaths"]["folder_format"] = "Music/{albumartist}/{title} [{bit_depth}B]"
+    config_path = root / "config.toml"
+    config_path.write_text(tomlkit.dumps(config))
+    album = AlbumMetadata.from_qobuz(client.get_metadata.return_value)
+    album_id = album.info.id
+    bits = FLAC(paths[0]).info.bits_per_sample
+    expected = root / "Music" / "Fleetwood Mac" / f"{album.album} [{bits}B]"
+    indexed_paths = {"101": "01.flac", "102": str(Path("Disc 2") / "01.flac")}
+    index = Downloads(config["database"]["downloads_path"])
+    index.record_album_files(str(root), "qobuz", album_id, str(folder), indexed_paths)
+    for name in ("cover.jpg", "booklet.pdf", "qobuz-metadata.json"):
+        (folder / name).write_bytes(b"keep")
+    before = [path.read_bytes() for path in paths]
+
+    runner = CliRunner()
+    command = [
+        "--config-path",
+        str(config_path),
+        "backfill",
+        str(folder),
+        "--rename-folder",
+    ]
+    result = runner.invoke(rip, command)
+    assert result.exit_code == 0, result.output
+    assert f"{folder} → {expected}" in result.output
+    assert "Dry run" in result.output
+    assert not (root / "Music").exists()
+    assert index.album_files(str(root), "qobuz", album_id) == (
+        str(folder),
+        indexed_paths,
+    )
+
+    expected.mkdir(parents=True)
+    result = runner.invoke(rip, [*command, "--apply"])
+    assert result.exit_code != 0
+    assert "destination already exists" in result.output
+    assert expected.is_dir()
+    assert [path.read_bytes() for path in paths] == before
+    expected.rmdir()
+
+    result = runner.invoke(rip, [*command, "--apply"])
+    assert result.exit_code == 0, result.output
+    assert not folder.exists()
+    assert index.album_files(str(root), "qobuz", album_id) == (
+        str(expected),
+        indexed_paths,
+    )
+    for name in ("cover.jpg", "booklet.pdf", "qobuz-metadata.json"):
+        assert (expected / name).read_bytes() == b"keep"
+    for relative in indexed_paths.values():
+        audio = expected / relative
+        assert FLAC(audio)["albumartist"] == ["Fleetwood Mac"]
+        assert audio.with_suffix(".lrc").is_file()
+    result = runner.invoke(
+        rip, [*command[:3], str(expected), "--rename-folder", "--apply"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "already matches" in result.output
+    assert "Updated 0 tracks" in result.output
+
+    config["filepaths"]["folder_format"] = "Sorted/{albumartist}/{id}"
+    config_path.write_text(tomlkit.dumps(config))
+    before_move = [(expected / path).read_bytes() for path in indexed_paths.values()]
+    result = runner.invoke(
+        rip, [*command[:3], str(expected), "--rename-folder", "--apply"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "Updated 0 tracks" in result.output
+    new_folder = root / "Sorted" / "Fleetwood Mac" / album_id
+    assert not expected.exists()
+    assert index.album_files(str(root), "qobuz", album_id) == (
+        str(new_folder),
+        indexed_paths,
+    )
+    assert [
+        (new_folder / path).read_bytes() for path in indexed_paths.values()
+    ] == before_move
+
+
+async def test_backfill_rename_rolls_back_if_index_update_fails(release):
+    folder, paths, client = release
+    album_id, files = backfill.read_backfill_folder(folder)
+    changes = await backfill.plan_backfill(client, album_id, files, album_artists=True)
+    before = [path.read_bytes() for path in paths]
+    target = folder.with_name("renamed")
+
+    def fail_index_update():
+        assert target.is_dir()
+        raise sqlite3.OperationalError("index unavailable")
+
+    with pytest.raises(sqlite3.OperationalError, match="index unavailable"):
+        backfill.apply_backfill(
+            folder, files, changes, rename_to=target, update_index=fail_index_update
+        )
+    assert not target.exists()
     assert [path.read_bytes() for path in paths] == before
     assert not list(folder.glob(".streamrip-backfill-*"))
 

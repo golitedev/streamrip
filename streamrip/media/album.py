@@ -71,6 +71,58 @@ def format_album_folder(
     )
 
 
+def _with_downloaded_quality(meta: AlbumMetadata, paths) -> AlbumMetadata:
+    quality = []
+    containers = set()
+    for path in paths:
+        audio = mutagen.File(path)
+        rate = getattr(audio.info, "sample_rate", 0) if audio is not None else 0
+        if not rate:
+            raise ValueError(f"Cannot determine audio quality for {path}")
+        quality.append((getattr(audio.info, "bits_per_sample", 0) or 0, rate))
+        container = Path(path).suffix[1:].upper()
+        if container == "M4A":
+            container = (
+                "ALAC" if getattr(audio.info, "codec", None) == "alac" else "AAC"
+            )
+        containers.add(container)
+
+    # Compare bit depth first and take the sample rate from that same track.
+    bits, rate = max(quality)
+    info = replace(
+        meta.info,
+        bit_depth=bits or None,
+        sampling_rate=rate / 1000 if rate % 1000 else rate // 1000,
+        container=containers.pop() if len(containers) == 1 else "Mixed",
+    )
+    return replace(meta, info=info)
+
+
+def plan_album_folder_rename(folder: Path, meta: AlbumMetadata, paths, config: Config):
+    template = config.session.filepaths.folder_format
+    fields = {name for _, name, _, _ in Formatter().parse(template)}
+    if fields.intersection({"bit_depth", "sampling_rate", "format", "container"}):
+        meta = _with_downloaded_quality(meta, paths)
+    try:
+        relative = Path(format_album_folder("", meta, config))
+    except KeyError as error:
+        raise ValueError(f"Unknown album folder template field: {error}") from None
+    if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+        raise ValueError("Album folder template must produce a relative album path")
+
+    downloads = config.session.downloads
+    root = Path(downloads.folder).expanduser().resolve()
+    if downloads.source_subdirectories:
+        root = (root / "Qobuz").resolve()
+    if folder == root:
+        raise ValueError(f"Cannot rename the configured download root: {root}")
+    if folder.is_relative_to(root):
+        return root, root / relative
+    if len(relative.parts) != 1:
+        raise ValueError("Set --folder to the library root for a nested album template")
+    return None, folder.parent / relative
+
+
 def _read_album_folder(folder: Path, album_id: str, recorded: dict[str, str]):
     files: dict[str, str] = {}
     other_editions = set()
@@ -434,37 +486,12 @@ class Album(Media):
         ):
             return
 
-        quality = []
-        containers = set()
-        for path in self.downloaded_paths:
-            try:
-                audio = mutagen.File(path)
-            except (OSError, mutagen.MutagenError) as error:
-                logger.warning("Cannot read audio quality for %s: %s", path, error)
-                return
-            rate = getattr(audio.info, "sample_rate", 0) if audio is not None else 0
-            if not rate:
-                logger.warning("Cannot determine audio quality for %s", path)
-                return
-            quality.append((getattr(audio.info, "bits_per_sample", 0) or 0, rate))
-            container = Path(path).suffix[1:].upper()
-            if container == "M4A":
-                container = (
-                    "ALAC" if getattr(audio.info, "codec", None) == "alac" else "AAC"
-                )
-            containers.add(container)
-
-        # Compare bit depth first and use the sample rate from that same track.
-        bits, rate = max(quality)
-        rate_khz = rate / 1000 if rate % 1000 else rate // 1000
-        container = containers.pop() if len(containers) == 1 else "Mixed"
-        info = replace(
-            self.meta.info,
-            bit_depth=bits or None,
-            sampling_rate=rate_khz,
-            container=container,
-        )
-        rendered = format_album_folder(root, replace(self.meta, info=info), self.config)
+        try:
+            meta = _with_downloaded_quality(self.meta, self.downloaded_paths)
+        except (OSError, mutagen.MutagenError, ValueError) as error:
+            logger.warning("Cannot read audio quality for %s: %s", self.folder, error)
+            return
+        rendered = format_album_folder(root, meta, self.config)
         source, target = Path(self.folder), Path(rendered)
         if source == target:
             return

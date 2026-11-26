@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import subprocess
 from functools import wraps
 from pathlib import Path
@@ -22,7 +23,13 @@ from .. import __version__, db
 from ..config import DEFAULT_CONFIG_PATH, Config, OutdatedConfigError, set_user_defaults
 from ..console import console
 from ..exceptions import NonStreamableError
-from ..metadata.backfill import apply_backfill, plan_backfill, read_backfill_folder
+from ..media.album import plan_album_folder_rename
+from ..metadata.backfill import (
+    apply_backfill,
+    check_rename_destination,
+    prepare_backfill,
+    read_backfill_folder,
+)
 from ..utils.ssl_utils import get_aiohttp_connector_kwargs
 from .main import Main
 
@@ -480,9 +487,14 @@ async def id(ctx, source, media_type, id):
     is_flag=True,
     help="Also replace album artist tags with Qobuz credits.",
 )
+@click.option(
+    "--rename-folder",
+    is_flag=True,
+    help="Use the configured folder template and refresh the album artist tags.",
+)
 @click.pass_context
 @coro
-async def backfill(ctx, folder, apply, album_artists):
+async def backfill(ctx, folder, apply, album_artists, rename_folder):
     """Refresh tags for one complete Qobuz album containing FLAC or MP3."""
     config = ctx.obj["config"]
     if config is None:
@@ -490,14 +502,52 @@ async def backfill(ctx, folder, apply, album_artists):
     folder = await asyncio.to_thread(folder.resolve)
     try:
         album_id, files = await asyncio.to_thread(read_backfill_folder, folder)
-        config.session.database.downloads_enabled = False
-        config.session.database.failed_downloads_enabled = False
+        database = config.session.database
+        index_path = database.downloads_path if database.downloads_enabled else None
+        database.downloads_enabled = False
+        database.failed_downloads_enabled = False
         with config as cfg:
             async with Main(cfg) as main:
                 client = await main.get_logged_in_client("qobuz")
-                changes = await plan_backfill(
-                    client, album_id, files, album_artists=album_artists
+                album, changes = await prepare_backfill(
+                    client,
+                    album_id,
+                    files,
+                    album_artists=album_artists or rename_folder,
                 )
+        target = None
+        update_index = None
+        if rename_folder:
+            root, target = await asyncio.to_thread(
+                plan_album_folder_rename,
+                folder,
+                album,
+                [file.path for file in files],
+                config,
+            )
+            await asyncio.to_thread(check_rename_destination, folder, target)
+            if target == folder:
+                click.echo("Album folder already matches the configured template.")
+                target = None
+            else:
+                click.echo(f"Album folder  {folder} → {target}")
+                if index_path is not None:
+
+                    def update_index():
+                        if root is None and not os.path.isfile(index_path):
+                            return
+                        db.Downloads(index_path).relocate_album_files(
+                            str(root) if root is not None else None,
+                            "qobuz",
+                            album_id,
+                            str(folder),
+                            str(target),
+                            {
+                                file.track_id: str(file.path.relative_to(folder))
+                                for file in files
+                            },
+                        )
+
         click.echo(
             f"Qobuz release {album_id}. {len(changes)} of {len(files)} tracks need updates."
         )
@@ -509,14 +559,24 @@ async def backfill(ctx, folder, apply, album_artists):
                     f"{change.file.path.relative_to(folder)}  {key.upper()}  {old} → {new}"
                 )
         if apply:
-            await asyncio.to_thread(apply_backfill, folder, files, changes)
+            await asyncio.to_thread(
+                apply_backfill,
+                folder,
+                files,
+                changes,
+                rename_to=target,
+                update_index=update_index,
+            )
             click.echo(f"Updated {len(changes)} tracks.")
+            if target is not None:
+                click.echo(f"Moved album to {target}")
         else:
             click.echo("Dry run. Use --apply to write these updates.")
     except (
         OSError,
         ValueError,
         RuntimeError,
+        sqlite3.Error,
         MutagenError,
         NonStreamableError,
     ) as error:

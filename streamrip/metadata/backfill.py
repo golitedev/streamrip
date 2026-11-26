@@ -1,4 +1,4 @@
-"""Plan and apply a metadata-only update to one complete Qobuz release."""
+"""Plan and apply tag updates to one complete Qobuz release."""
 
 import hashlib
 import json
@@ -6,7 +6,8 @@ import os
 import shutil
 import stat
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -108,6 +109,13 @@ def read_backfill_folder(folder: Path) -> tuple[str, list[_AlbumFile]]:
 
 
 async def plan_backfill(client, album_id, files, *, album_artists=False):
+    _, changes = await prepare_backfill(
+        client, album_id, files, album_artists=album_artists
+    )
+    return changes
+
+
+async def prepare_backfill(client, album_id, files, *, album_artists=False):
     response = await client.get_metadata(album_id, "album")
     if str(response.get("id")) != album_id:
         raise ValueError("Qobuz returned a different release ID")
@@ -171,7 +179,7 @@ async def plan_backfill(client, album_id, files, *, album_artists=False):
         }
         if changes:
             plan.append(BackfillChange(file, changes))
-    return plan
+    return album, plan
 
 
 def _flac_audio_start(source, path):
@@ -238,13 +246,56 @@ def _stage_file(change: BackfillChange, staged: Path) -> None:
         raise ValueError(f"Backfill verification failed: {source}")
 
 
-def apply_backfill(folder: Path, files: list[_AlbumFile], plan: list[BackfillChange]):
-    if not plan:
+def check_rename_destination(folder: Path, target: Path):
+    if target == folder:
         return
+    if os.path.lexists(target):
+        raise FileExistsError(f"Album rename destination already exists: {target}")
+    if (
+        target.resolve() != target
+        or folder in target.parents
+        or target in folder.parents
+    ):
+        raise ValueError(f"Unsafe album rename destination: {target}")
+
+
+def _rename_folder(folder: Path, target: Path):
+    check_rename_destination(folder, target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        # Windows rename already fails if the destination exists.
+        folder.rename(target)
+        return
+    # POSIX rename can replace an empty directory. Reserve the path exclusively
+    # so it can only replace the empty directory created by this operation.
+    target.mkdir()
+    try:
+        folder.rename(target)
+    except BaseException:
+        with suppress(OSError):
+            target.rmdir()
+        raise
+
+
+def apply_backfill(
+    folder: Path,
+    files: list[_AlbumFile],
+    plan: list[BackfillChange],
+    *,
+    rename_to: Path | None = None,
+    update_index: Callable[[], None] | None = None,
+):
+    if rename_to == folder:
+        rename_to = None
+    if not plan and rename_to is None:
+        return
+    if rename_to is not None:
+        check_rename_destination(folder, rename_to)
     staging = Path(tempfile.mkdtemp(prefix=".streamrip-backfill-", dir=folder))
     staged_files = []
     published = []
     keep_backups = False
+    moved = False
     try:
         (staging / "original-paths.json").write_text(
             json.dumps(
@@ -275,7 +326,23 @@ def apply_backfill(folder: Path, files: list[_AlbumFile], plan: list[BackfillCha
             new_version = _file_version(updated)
             os.replace(updated, file.path)
             published.append((file.path, backup, new_version))
+        if rename_to is not None:
+            _rename_folder(folder, rename_to)
+            staging = rename_to / staging.name
+            moved = True
+            if update_index is not None:
+                update_index()
     except BaseException:
+        if moved:
+            try:
+                _rename_folder(rename_to, folder)
+                staging = folder / staging.name
+            except (OSError, ValueError):
+                keep_backups = True
+                raise RuntimeError(
+                    f"Album rollback incomplete. Album is at {rename_to}. "
+                    f"Backfill staging is in {staging}."
+                ) from None
         for path, backup, new_version in reversed(published):
             try:
                 if _file_version(path) != new_version:

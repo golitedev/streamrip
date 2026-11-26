@@ -214,6 +214,32 @@ class Downloads(DatabaseBase):
                 (root, source, album_id, folder, json.dumps(files)),
             )
 
+    def relocate_album_files(
+        self,
+        root: str | None,
+        source: str,
+        album_id: str,
+        old_folder: str,
+        new_folder: str,
+        files: dict[str, str],
+    ):
+        """Move matching index entries and index a previously untracked album."""
+        tracks = json.dumps(files)
+        with sqlite3.connect(self.path) as conn:
+            self._create_album_table(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE album_files SET folder=?, tracks=? "
+                "WHERE source=? AND id=? AND folder=?",
+                (new_folder, tracks, source, album_id, old_folder),
+            )
+            if root is not None:
+                conn.execute(
+                    "INSERT INTO album_files VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(root, source, id) DO NOTHING",
+                    (root, source, album_id, new_folder, tracks),
+                )
+
     @staticmethod
     def _create_album_table(conn):
         conn.execute(

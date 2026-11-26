@@ -259,6 +259,14 @@ its stored Qobuz album and track IDs. Add `--apply` to update `RELEASEDATE`,
 tags. Add `--album-artists` to also replace the album artist tags with Qobuz
 credits.
 
+Add `--rename-folder` to preview a new folder path using the configured album
+template and the audio quality of the files on disk. This option also refreshes
+the album artist tags. With `--apply`, Streamrip moves the whole folder,
+including artwork, booklets, and sidecars, and updates the download index when
+enabled. An occupied destination stops the operation. For a nested folder
+template, the album must be inside the configured Qobuz download root. Use the
+global `--folder` option to select a different library root.
+
 Streamrip stages and verifies the changed files before replacing them. It checks
 that their encoded audio is identical and preserves other tags, covers, and lyric
 sidecars. Rescan your music server after updating an album. Album resume warns
