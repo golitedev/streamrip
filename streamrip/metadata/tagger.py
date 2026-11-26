@@ -105,6 +105,8 @@ FLAC_KEY.update(
             "label",
             "barcode",
             "originaldate",
+            "releasedate",
+            "releasetype",
             "work",
             "artists",
             "albumartists",
@@ -116,7 +118,10 @@ FLAC_KEY.update(
 )
 MP4_KEY = dict(zip(METADATA_TYPES, MP4_KEYS))
 MP3_KEY = dict(zip(METADATA_TYPES, MP3_KEYS))
+MP3_KEY["releasedate"] = id3.TDRL
 MP4_FREEFORM = "----:com.apple.iTunes:"
+# Use the release-type field recognized by players for ID3 and MP4.
+CUSTOM_TAG_NAMES = {"RELEASETYPE": "MusicBrainz Album Type"}
 
 
 class Container(Enum):
@@ -198,7 +203,9 @@ class Container(Enum):
                 frame = v(encoding=3, text=text)
                 out.append((frame.HashKey, frame))
         for key, values in self._qobuz_extra_tags(meta, excluded, MP3_KEY):
-            frame = id3.TXXX(encoding=3, desc=key, text=values)
+            frame = id3.TXXX(
+                encoding=3, desc=CUSTOM_TAG_NAMES.get(key, key), text=values
+            )
             out.append((frame.HashKey, frame))
         return out
 
@@ -220,13 +227,18 @@ class Container(Enum):
                 text = self._attr_from_meta(meta, k)
 
             if v is not None and text is not None:
+                if k == "compilation":
+                    text = bool(text)
                 out.append((v, text))
+        # The existing ©day atom already carries the release date for MP4.
         out.extend(
             (
-                MP4_FREEFORM + key,
+                MP4_FREEFORM + CUSTOM_TAG_NAMES.get(key, key),
                 [MP4FreeForm(value.encode("utf-8")) for value in values],
             )
-            for key, values in self._qobuz_extra_tags(meta, excluded, MP4_KEY)
+            for key, values in self._qobuz_extra_tags(
+                meta, excluded | {"releasedate"}, MP4_KEY
+            )
         )
         return out
 

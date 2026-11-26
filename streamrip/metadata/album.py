@@ -21,6 +21,14 @@ from .util import format_copyright, get_quality_id, safe_get, typed
 
 PHON_COPYRIGHT = "\u2117"
 COPYRIGHT = "\u00a9"
+QOBUZ_RELEASE_TYPES = {
+    "album": "album",
+    "single": "single",
+    "epmini": "ep",
+    "ep": "ep",
+    "compilation": "compilation",
+    "bestof": "compilation",
+}
 
 logger = logging.getLogger("streamrip")
 
@@ -62,6 +70,9 @@ class AlbumMetadata:
     originaldate: str | None = None
     qobuz_album_id: str | None = None
     version: str = ""
+    releasedate: str | None = None
+    releasetype: str | None = None
+    qobuz_credit_names: list[str] = field(default_factory=list)
 
     def get_genres(self) -> str:
         return ", ".join(self.genre)
@@ -106,13 +117,16 @@ class AlbumMetadata:
         genre = text(safe_get(resp, "genre", "name"))
         genres = [genre] if genre else []
         originaldate = release_date(resp.get("release_date_original"))
-        date = (
+        releasedate = (
             release_date(resp.get("release_date_download"))
             or release_date(resp.get("release_date_stream"))
             or release_date(resp.get("release_date"))
-            or originaldate
         )
+        date = releasedate or originaldate
         year = date[:4] if date is not None else "Unknown"
+        releasetype = QOBUZ_RELEASE_TYPES.get(
+            (text(resp.get("release_type")) or "").casefold()
+        )
 
         _copyright = resp.get("copyright", "")
 
@@ -124,17 +138,19 @@ class AlbumMetadata:
                 if primary and name_key(primary) not in {name_key(n) for n in featured}
                 else []
             )
-        albumartists = unique_names([*main, *featured])
         tracks = safe_get(resp, "tracks", "items", default=[]) or []
-        display_main = main
+        credit_names = []
         if (
             len(main) == 1
             and primary
             and name_key(primary) not in {name_key(name) for name in featured}
             and corroborates_group_credit(resp["artist"], main[0], [*tracks, track])
         ):
-            display_main = [primary]
-        albumartist = artist_credit(display_main, featured) or "Unknown Artist"
+            # The structured member name can still help parse track credits.
+            credit_names = unique_names([*main, *featured])
+            main = [primary]
+        albumartist = artist_credit(main, featured) or "Unknown Artist"
+        albumartists = unique_names([*main, *featured])
 
         albumcomposer = text(safe_get(resp, "composer", "name"))
         _label = resp.get("label")
@@ -186,7 +202,7 @@ class AlbumMetadata:
             covers=cover_urls,
             albumcomposer=albumcomposer,
             comment=None,
-            compilation=None,
+            compilation="1" if releasetype == "compilation" else None,
             copyright=_copyright,
             date=date,
             description=description,
@@ -200,6 +216,9 @@ class AlbumMetadata:
             barcode=text(resp.get("upc")),
             originaldate=originaldate,
             qobuz_album_id=item_id,
+            releasedate=releasedate,
+            releasetype=releasetype,
+            qobuz_credit_names=credit_names,
         )
 
     @classmethod

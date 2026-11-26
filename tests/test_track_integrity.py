@@ -405,6 +405,8 @@ async def test_converted_track_reopens_with_qobuz_tags(track, codec, extension):
         pytest.skip("ffmpeg executable is required for conversion tests")
     track.config.session.conversion.enabled = True
     track.config.session.conversion.codec = codec
+    track.meta.album.releasetype = "compilation"
+    track.meta.album.compilation = "1"
     await track.rip()
     target = Path(track.download_path)
     assert target.suffix == extension
@@ -433,4 +435,18 @@ async def test_converted_track_reopens_with_qobuz_tags(track, codec, extension):
 
     assert first_tag(composer_key) == track.meta.composer
     assert first_tag(date_key) == track.meta.album.date
+    if codec == "MP3":
+        assert str(audio.tags["TDRL"]) == track.meta.album.releasedate
+        assert str(audio.tags["TCMP"]) == "1"
+        assert str(audio.tags["TXXX:MusicBrainz Album Type"]) == "compilation"
+    elif extension == ".m4a":
+        assert audio.tags["©day"] == [track.meta.album.releasedate]
+        assert audio.tags["cpil"] is True
+        assert audio.tags["----:com.apple.iTunes:MusicBrainz Album Type"] == [
+            b"compilation"
+        ]
+    else:
+        assert audio.tags["releasedate"] == [track.meta.album.releasedate]
+        assert audio.tags["compilation"] == ["1"]
+        assert audio.tags["releasetype"] == ["compilation"]
     track.db.set_downloaded.assert_called_once_with(track.meta.info.id)

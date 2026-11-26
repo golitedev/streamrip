@@ -71,10 +71,11 @@ class TrackMetadata:
         discnumber = typed(resp.get("media_number", 1), int)
         primary = text(safe_get(resp, "performer", "name"))
         main, featured = structured_artists(resp.get("artists"))
+        album_credit_names = album.qobuz_credit_names or album.albumartists
         credits = contributor_credits(
             resp.get("performers"),
-            [primary, composer, *album.albumartists, *main, *featured],
-            artist_names=[primary, *album.albumartists, *main, *featured],
+            [primary, composer, *album_credit_names, *main, *featured],
+            artist_names=[primary, *album_credit_names, *main, *featured],
         )
         parsed_main = credits.pop("main", [])
         parsed_featured = credits.pop("featured", [])

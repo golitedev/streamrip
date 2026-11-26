@@ -16,6 +16,7 @@ from streamrip.metadata.qobuz import (
     structured_artists,
     with_version,
 )
+from streamrip.metadata.tagger import Container
 
 with open("tests/qobuz_track_resp.json") as f:
     BASE = json.load(f)
@@ -107,6 +108,83 @@ def test_plain_description_flac_roundtrip(tmp_path):
 )
 def test_dates(value, expected):
     assert release_date(value) == expected
+
+
+@pytest.mark.parametrize(
+    "raw, release_type, compilation",
+    [
+        ("album", "album", None),
+        ("single", "single", None),
+        ("epmini", "ep", None),
+        ("compilation", "compilation", "1"),
+        ("bestof", "compilation", "1"),
+        ("unrecognized", None, None),
+        (None, None, None),
+    ],
+)
+def test_qobuz_release_type_and_compilation(raw, release_type, compilation):
+    album = AlbumMetadata.from_qobuz(BASE["album"] | {"release_type": raw})
+    assert album.releasetype == release_type
+    assert album.compilation == compilation
+
+
+def test_single_and_album_downloads_share_release_tags(tmp_path):
+    resp = copy.deepcopy(BASE)
+    resp["album"].update(
+        release_type="bestof",
+        release_date_download="2024-07-12",
+        release_date_stream="2024-07-19",
+        release_date_original="1977-09-01",
+    )
+    album = AlbumMetadata.from_album_resp(
+        resp["album"] | {"tracks": {"items": [resp]}}, "qobuz"
+    )
+    single = AlbumMetadata.from_track_resp(resp, "qobuz")
+    track = TrackMetadata.from_qobuz(album, resp)
+    single_track = TrackMetadata.from_qobuz(single, resp)
+    assert Container.FLAC.get_tag_pairs(track) == Container.FLAC.get_tag_pairs(
+        single_track
+    )
+
+    path = tmp_path / "reissue.flac"
+    shutil.copy("tests/silence.flac", path)
+    asyncio.run(tag_file(str(path), track, None, verify=True))
+    audio = FLAC(path)
+    assert audio["date"] == audio["releasedate"] == ["2024-07-12"]
+    assert audio["year"] == ["2024"]
+    assert audio["originaldate"] == ["1977-09-01"]
+    assert audio["releasetype"] == ["compilation"]
+    assert audio["compilation"] == ["1"]
+    assert audio["tracktotal"] == ["12"]
+
+    excluded = {"releasedate", "releasetype", "compilation"}
+    removed = {
+        "RELEASEDATE",
+        "RELEASETYPE",
+        "COMPILATION",
+        "TDRL",
+        "TCMP",
+        "cpil",
+        "TXXX:MusicBrainz Album Type",
+        "----:com.apple.iTunes:MusicBrainz Album Type",
+    }
+    for container in Container:
+        tags = dict(container.get_tag_pairs(track, exclude=excluded))
+        assert removed.isdisjoint(tags)
+    mp4_without_date = dict(
+        Container.AAC.get_tag_pairs(track, exclude={"date", "year"})
+    )
+    assert "©day" not in mp4_without_date
+    assert "----:com.apple.iTunes:RELEASEDATE" not in mp4_without_date
+
+
+def test_original_date_is_only_a_fallback_for_legacy_date_tags():
+    album = AlbumMetadata.from_qobuz(
+        BASE["album"] | {"release_date_download": None, "release_date_stream": None}
+    )
+    assert album.releasedate is None
+    assert album.date == album.originaldate == "2023-10-27"
+    assert album.year == "2023"
 
 
 @pytest.mark.parametrize(
@@ -394,10 +472,10 @@ def bill_evans_release():
     return resp
 
 
-def test_corroborated_group_is_the_album_display_credit(bill_evans_release, tmp_path):
+def test_corroborated_group_is_the_album_credit(bill_evans_release, tmp_path):
     meta = metadata(bill_evans_release)
     assert meta.album.albumartist == "Bill Evans Trio"
-    assert meta.album.albumartists == ["Bill Evans"]
+    assert meta.album.albumartists == ["Bill Evans Trio"]
     assert meta.album.format_folder_path("{albumartist}") == "Bill Evans Trio"
 
     path = tmp_path / "test.flac"
@@ -405,14 +483,22 @@ def test_corroborated_group_is_the_album_display_credit(bill_evans_release, tmp_
     asyncio.run(tag_file(str(path), meta, None))
     audio = FLAC(path)
     assert audio["albumartist"] == ["Bill Evans Trio"]
-    assert audio["albumartists"] == ["Bill Evans"]
+    assert audio["albumartists"] == ["Bill Evans Trio"]
 
 
 def test_single_track_can_corroborate_the_group_credit(bill_evans_release):
     del bill_evans_release["album"]["tracks"]
     album = AlbumMetadata.from_track_resp(bill_evans_release, "qobuz")
     assert album.albumartist == "Bill Evans Trio"
-    assert album.albumartists == ["Bill Evans"]
+    assert album.albumartists == ["Bill Evans Trio"]
+
+
+def test_structured_member_can_still_corroborate_track_credits(bill_evans_release):
+    bill_evans_release["performers"] = "Bill Evans, Main Artist, Piano"
+    meta = metadata(bill_evans_release)
+    assert meta.album.albumartists == ["Bill Evans Trio"]
+    assert meta.artists == ["Bill Evans"]
+    assert meta.credits["performer"] == ["Bill Evans (Piano)"]
 
 
 def test_group_credit_requires_matching_track_performer(bill_evans_release):
