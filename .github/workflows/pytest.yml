@@ -13,6 +13,9 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ['3.10', '3.13', '3.15']
     steps:
     - uses: actions/checkout@v3
       name: Check out repository code
@@ -20,12 +23,12 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@v4
       with:
-        python-version: '3.10'  # Specify the Python version
-        
+        python-version: ${{ matrix.python-version }}
+
     - name: Install and configure Poetry
       uses: snok/install-poetry@v1
       with:
-        version: 1.5.1
+        version: 2.2.1
         virtualenvs-create: false
         virtualenvs-in-project: true
         installer-parallel: true
