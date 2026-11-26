@@ -109,7 +109,6 @@ FLAC_KEY.update(
             "releasedate",
             "releasetype",
             "qobuz_release_type",
-            "qobuz_group_id",
             "work",
             "artists",
             "albumartists",
@@ -323,6 +322,16 @@ class Container(Enum):
         for k, v in tags:
             audio[k] = v
 
+    def clear_qobuz_group_id(self, audio):
+        self._remove_tags(
+            audio,
+            {
+                "qobuz_group_id",
+                "txxx:qobuz_group_id",
+                MP4_FREEFORM.casefold() + "qobuz_group_id",
+            },
+        )
+
     def clear_playlist_release_tags(self, audio):
         fields = PLAYLIST_RELEASE_FIELDS | {"originalyear", "musicbrainz_albumtype"}
         if self == Container.MP3:
@@ -344,6 +353,9 @@ class Container(Enum):
             names = {MP4_FREEFORM.casefold() + key for key in fields} | {"©day", "cpil"}
         else:
             names = fields
+        self._remove_tags(audio, names)
+
+    def _remove_tags(self, audio, names):
         tags = audio if self == Container.MP3 else audio.tags
         if tags is not None:
             for key in list(tags.keys()):
@@ -405,6 +417,8 @@ async def tag_file(
     audio = container.get_mutagen_class(path)
     tags = container.get_tag_pairs(meta, exclude)
     logger.debug("Writing tags: %s", ", ".join(key for key, _ in tags))
+    if meta.qobuz_track_id is not None:
+        container.clear_qobuz_group_id(audio)
     if meta.album.qobuz_playlist_source:
         container.clear_playlist_release_tags(audio)
     container.tag_audio(audio, tags)

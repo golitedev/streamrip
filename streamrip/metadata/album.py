@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from hashlib import sha256
 from typing import Optional
 
 from ..filepath_utils import clean_filename, clean_filepath
@@ -79,11 +78,8 @@ class AlbumMetadata:
     qobuz_credit_names: list[str] = field(default_factory=list)
     qobuz_playlist_source: dict[str, str | list[str]] = field(default_factory=dict)
     qobuz_release_type: str | None = None
-    qobuz_group_id: str | None = None
 
-    def use_qobuz_playlist_album(
-        self, title: str, *, playlist_id: str | None = None
-    ) -> None:
+    def use_qobuz_playlist_album(self, title: str) -> None:
         self.qobuz_playlist_source = {
             key: value
             for key in (
@@ -103,8 +99,6 @@ class AlbumMetadata:
         self.album = title
         self.albumartist = "Various Artists"
         self.albumartists = [self.albumartist]
-        identity = f"id:{playlist_id}" if playlist_id is not None else f"title:{title}"
-        self.qobuz_group_id = f"qobuz:playlist:{sha256(identity.encode()).hexdigest()}"
 
     def get_genres(self) -> str:
         return ", ".join(self.genre)
@@ -247,7 +241,6 @@ class AlbumMetadata:
             releasetype=releasetype,
             qobuz_credit_names=credit_names,
             qobuz_release_type=qobuz_release_type,
-            qobuz_group_id=f"qobuz:album:{item_id}",
         )
 
     @classmethod

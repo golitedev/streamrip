@@ -83,6 +83,10 @@ class QobuzMetadataArchive:
     _attempted: set[str] = field(default_factory=set, init=False, repr=False)
 
     @property
+    def group_id(self) -> str:
+        return f"qobuz:album:{self.album['id']}"
+
+    @property
     def missing_track_ids(self) -> list[str]:
         return [
             track_id for track_id in self.expected_tracks if track_id not in self.tracks
@@ -128,6 +132,7 @@ class QobuzMetadataArchive:
         )
 
     def load_existing(self, folder: Path) -> bool:
+        """Load saved track responses and report whether the group ID is current."""
         path = folder / FILENAME
         if path.is_symlink():
             raise ValueError(f"Expected a regular metadata file: {path}")
@@ -147,11 +152,12 @@ class QobuzMetadataArchive:
                 response := data["tracks"].get(track_id), dict
             ):
                 self.record_track(track_id, response)
-        return True
+        return data.get("qobuz_group_id") == self.group_id
 
     def save(self, folder: Path):
         document = {
             "schema_version": 1,
+            "qobuz_group_id": self.group_id,
             "album": self.album,
             "tracks": {
                 track_id: self.tracks[track_id]

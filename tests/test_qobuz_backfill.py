@@ -39,6 +39,7 @@ def release(tmp_path):
         audio = FLAC(path)
         audio["qobuz_album_id"] = str(response["id"])
         audio["qobuz_track_id"] = str(track["id"])
+        audio["qobuz_group_id"] = f"qobuz:album:{response['id']}"
         audio["releasedate"] = "1977"
         audio["compilation"] = "1"
         audio["albumartist"] = "My Album Credit"
@@ -69,6 +70,7 @@ def test_backfill_command_is_dry_run_by_default_and_updates_only_selected_tags(
     assert result.exit_code == 0, result.output
     assert "Dry run" in result.output
     assert "RELEASEDATE" in result.output
+    assert "QOBUZ_GROUP_ID" in result.output
     assert [path.read_bytes() for path in paths] == before
 
     result = runner.invoke(rip, [*command, "--apply"])
@@ -79,6 +81,7 @@ def test_backfill_command_is_dry_run_by_default_and_updates_only_selected_tags(
         assert audio["releasedate"] == ["1977-02-04"]
         assert audio["releasetype"] == ["album"]
         assert audio["qobuz_release_type"] == ["album"]
+        assert "qobuz_group_id" not in audio
         assert "compilation" not in audio
         assert audio["albumartist"] == ["My Album Credit"]
         assert audio["custom"] == ["my tag"]
@@ -276,6 +279,7 @@ def test_backfill_adds_extras_after_rename_and_only_fetches_missing_data(
     sidecar = target / "qobuz-metadata.json"
     saved = json.loads(sidecar.read_text())
     assert saved["album"]["id"] == raw_album["id"]
+    assert saved["qobuz_group_id"] == f"qobuz:album:{album_id}"
     assert saved["tracks"]["101"]["performers"] == "Jean Dœ, Producer"
     assert saved["missing_track_ids"] == ["102"]
     assert [call.args for call in client.get_metadata.await_args_list] == [
@@ -301,6 +305,19 @@ def test_backfill_adds_extras_after_rename_and_only_fetches_missing_data(
         ("102", "track"),
     ]
     assert booklet_urls == ["https://example.test/missing.pdf"]
+
+    # Upgrade an older complete sidecar without fetching track metadata again.
+    del completed["qobuz_group_id"]
+    sidecar.write_text(json.dumps(completed))
+    client.get_metadata.reset_mock()
+    result = runner.invoke(rip, [*command, str(target), *extras, "--apply"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(sidecar.read_text()) == completed | {
+        "qobuz_group_id": f"qobuz:album:{album_id}"
+    }
+    assert [call.args for call in client.get_metadata.await_args_list] == [
+        (album_id, "album")
+    ]
 
     client.get_metadata.reset_mock()
     result = runner.invoke(rip, [*command, str(target), *extras, "--apply"])
@@ -348,6 +365,7 @@ async def test_mixed_album_backfill_keeps_mp3_audio_and_unrelated_frames(release
         audio.add_tags()
     audio.tags.add(TXXX(encoding=3, desc="QOBUZ_ALBUM_ID", text=["0603497941032"]))
     audio.tags.add(TXXX(encoding=3, desc="QOBUZ_TRACK_ID", text=["102"]))
+    audio.tags.add(TXXX(encoding=3, desc="QOBUZ_GROUP_ID", text=["legacy"]))
     audio.tags.add(COMM(encoding=3, lang="eng", desc="extra", text=["keep this"]))
     audio.save()
     before = backfill._audio_digest(mp3, MP3(mp3))
@@ -358,7 +376,7 @@ async def test_mixed_album_backfill_keeps_mp3_audio_and_unrelated_frames(release
     assert backfill._audio_digest(mp3, after) == before
     assert after.tags["COMM:extra:eng"].text == ["keep this"]
     assert str(after.tags["TDRL"]) == "1977-02-04"
-    assert str(after.tags["TXXX:QOBUZ_GROUP_ID"]) == f"qobuz:album:{album_id}"
+    assert not any(key.casefold() == "txxx:qobuz_group_id" for key in after.tags)
     assert not await backfill.plan_backfill(
         client, *backfill.read_backfill_folder(folder)
     )

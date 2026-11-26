@@ -340,6 +340,7 @@ async def test_qobuz_metadata_sidecar_keeps_raw_responses_across_resume(
         saved = json.loads(await asyncio.to_thread(first_sidecar.read_text))
         assert calls == [(album_id, "album"), (first, "track"), (second, "track")]
         assert saved["missing_track_ids"] == [second]
+        assert saved["qobuz_group_id"] == f"qobuz:album:{album_id}"
         assert saved["album"]["tracks"] == response["tracks"]
         assert saved["album"]["goodies"] == [
             {"url": None},

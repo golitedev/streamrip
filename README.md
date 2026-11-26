@@ -100,8 +100,9 @@ kept, and booklet download errors are logged without failing the album's audio.
 Set `save_metadata_json = true` under `[qobuz]` to save `qobuz-metadata.json`
 in the final album folder. It contains the complete catalog album response under
 `album` and the dedicated catalog track responses under `tracks`, keyed by Qobuz
-track ID. It preserves raw credits and fields beyond the FLAC tags. Credentials
-and signed URLs are excluded. The option defaults to `false`.
+track ID. It preserves raw credits and fields beyond the FLAC tags. The
+top-level `qobuz_group_id` is derived from the Qobuz release ID. Credentials and
+signed URLs are excluded. The option defaults to `false`.
 
 The sidecar reuses the catalog calls made during a fresh album download. On a
 rerun, it keeps previously saved track responses and looks up reused tracks
@@ -237,26 +238,14 @@ stored in `QOBUZ_SOURCE_*` tags.
 Qobuz box sets use the standard album release type. `QOBUZ_RELEASE_TYPE` retains
 the source value, including `boxset`, on individual files.
 
-### Group Qobuz releases in Navidrome
-
-`QOBUZ_GROUP_ID` is shared by tracks from one release or one synthetic Qobuz
-playlist album. Navidrome can use it to group mixed formats and distinguish
-separate releases with the same album title. To opt in, add this to your
-Navidrome configuration and rescan. Existing FLAC and MP3 album folders can get
-the tag through backfill.
-
-```toml
-Tags.qobuz_group_id.Aliases = ["qobuz_group_id", "txxx:qobuz_group_id", "----:com.apple.itunes:qobuz_group_id"]
-PID.Album = "qobuz_group_id|musicbrainz_albumid|albumartistid,album,albumversion,releasedate"
-```
-
 ### Backfill Qobuz album tags
 
 Use `rip backfill "/path/to/album"` to preview updates for one complete Qobuz
 album containing FLAC or MP3, including disc subfolders. Streamrip matches each file to the release by
 its stored Qobuz album and track IDs. Add `--apply` to update `RELEASEDATE`,
-`RELEASETYPE`, `QOBUZ_RELEASE_TYPE`, `QOBUZ_GROUP_ID`, `COMPILATION`, and missing track ReplayGain
-tags. Add `--album-artists` to also replace the album artist tags with Qobuz
+`RELEASETYPE`, `QOBUZ_RELEASE_TYPE`, `COMPILATION`, and missing track ReplayGain
+tags. Backfill also removes the legacy `QOBUZ_GROUP_ID` audio tag. Add
+`--album-artists` to also replace the album artist tags with Qobuz
 credits.
 
 Add `--rename-folder` to preview a new folder path using the configured album
@@ -269,6 +258,7 @@ global `--folder` option to select a different library root.
 
 Use `--metadata-json` to create or complete `qobuz-metadata.json`. It uses saved
 track responses from the album's existing sidecar and requests only missing ones.
+Existing sidecars also gain the derived `qobuz_group_id`.
 Use `--booklets` to save missing PDFs included with the release. A dry run lists
 the proposed files, and `--apply` saves them in the final album folder.
 

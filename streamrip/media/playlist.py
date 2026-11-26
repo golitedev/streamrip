@@ -42,7 +42,6 @@ class PendingPlaylistTrack(Pending):
     position: int
     db: Database
     playlist_total: int | None = None
-    playlist_id: str | None = None
 
     async def resolve(self) -> Track | None:
         if self.db.downloaded(self.id):
@@ -77,9 +76,7 @@ class PendingPlaylistTrack(Pending):
             meta.discnumber = album.disctotal = 1
         if c.set_playlist_to_album:
             if self.client.source == "qobuz":
-                album.use_qobuz_playlist_album(
-                    self.playlist_name, playlist_id=self.playlist_id
-                )
+                album.use_qobuz_playlist_album(self.playlist_name)
             else:
                 album.album = self.playlist_name
 
@@ -194,7 +191,6 @@ class PendingPlaylist(Pending):
                 position + 1,
                 self.db,
                 playlist_total=len(track_ids),
-                playlist_id=str(self.id),
             )
             for position, id in enumerate(track_ids)
         ]
@@ -281,7 +277,6 @@ class PendingLastfmPlaylist(Pending):
                     pos,
                     self.db,
                     playlist_total=len(results),
-                    playlist_id=self.lastfm_url,
                 ),
             )
 

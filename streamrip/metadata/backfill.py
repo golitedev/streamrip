@@ -147,8 +147,8 @@ async def prepare_backfill(
     metadata_to_save = None
     if metadata_folder is not None:
         archive = QobuzMetadataArchive(response, expected_tracks)
-        loaded = await asyncio.to_thread(archive.load_existing, metadata_folder)
-        if not loaded or archive.missing_track_ids:
+        current_group = await asyncio.to_thread(archive.load_existing, metadata_folder)
+        if not current_group or archive.missing_track_ids:
             metadata_to_save = archive
 
     album_tags = {}
@@ -156,8 +156,6 @@ async def prepare_backfill(
         album_tags["releasedate"] = [album.releasedate]
     if album.qobuz_release_type is not None:
         album_tags["qobuz_release_type"] = [album.qobuz_release_type]
-    if album.qobuz_group_id is not None:
-        album_tags["qobuz_group_id"] = [album.qobuz_group_id]
     if album.releasetype is not None:
         album_tags["releasetype"] = [album.releasetype]
         album_tags["compilation"] = [album.compilation] if album.compilation else None
@@ -173,6 +171,8 @@ async def prepare_backfill(
     plan = []
     for file in files:
         target = dict(album_tags)
+        if "qobuz_group_id" in file.tags:
+            target["qobuz_group_id"] = None
         missing = {
             key
             for key in _TRACK_GAIN
