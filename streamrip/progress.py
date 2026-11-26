@@ -36,7 +36,7 @@ class ProgressManager:
         self._text_cache = self.gen_title_text()
         self.live = Live(Group(self._text_cache, self.progress), refresh_per_second=10)
 
-    def get_callback(self, total: int, desc: str):
+    def get_callback(self, total: int | None, desc: str):
         if not self.started:
             self.live.start()
             self.started = True
@@ -50,7 +50,10 @@ class ProgressManager:
         def _callback_done():
             self.progress.update(task, visible=False)
 
-        return Handle(_callback_update, _callback_done)
+        def _set_total(total: int):
+            self.progress.update(task, total=total)
+
+        return Handle(_callback_update, _callback_done, _set_total)
 
     def cleanup(self):
         if self.started:
@@ -79,6 +82,7 @@ class ProgressManager:
 class Handle:
     update: Callable[[int], None]
     done: Callable[[], None]
+    set_total: Callable[[int], None]
 
     def __enter__(self):
         return self.update
@@ -91,10 +95,10 @@ class Handle:
 _p = ProgressManager()
 
 
-def get_progress_callback(enabled: bool, total: int, desc: str) -> Handle:
+def get_progress_callback(enabled: bool, total: int | None, desc: str) -> Handle:
     global _p
     if not enabled:
-        return Handle(lambda _: None, lambda: None)
+        return Handle(lambda _: None, lambda: None, lambda _: None)
     return _p.get_callback(total, desc)
 
 

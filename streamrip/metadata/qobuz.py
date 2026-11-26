@@ -186,6 +186,7 @@ PERFORMER_ROLES = {
     "soprano",
     "tenor",
     "baritone",
+    "bassbaritonevocals",
     "mezzosoprano",
     "sopranovocals",
     "tenorvocals",
@@ -284,7 +285,7 @@ PERFORMER_ROLES = {
     "additionalprogrammer",
 }
 # Additional roles establish boundaries without implying a performing artist.
-KNOWN_ROLES = (
+ARTIST_CREDIT_ROLES = (
     set(ROLE_TAGS)
     | PERFORMER_ROLES
     | {
@@ -296,8 +297,8 @@ KNOWN_ROLES = (
         "artist",
         "beats",
         "musicproduction",
-        "digitaleditor",
         "sampledartist",
+        "digitaleditor",
         "graphicdesign",
         "adapter",
         "videowriter",
@@ -316,6 +317,61 @@ KNOWN_ROLES = (
         "orchestralcontractor",
     }
 )
+
+
+# A newly recognized contributor role can establish the name boundary without
+# promoting the contributor to a main or featured artist.
+ROLE_TAGS.update(
+    {
+        "librettist": ("librettist",),
+        "producedengineeredby": ("producer", "engineer"),
+        "compilationproducer": ("producer", "compilationproducer"),
+        "reissueproducer": ("producer", "reissueproducer"),
+        "choirarranger": ("arranger",),
+        "stringsconductor": ("conductor",),
+        "chorusdirector": ("director", "chorusdirector"),
+        "digitalmasterer": ("engineer", "masteringengineer"),
+        "digitalremasterer": ("engineer", "remasteringengineer"),
+        "digitalremasteringmasterer": ("engineer", "remasteringengineer"),
+        "soundengineer": ("engineer",),
+        "tonmeister": ("engineer", "tonmeister"),
+        "editingengineer": ("engineer",),
+        "digitaleditor": ("editor",),
+        "remasteringsupervisor": ("remasteringsupervisor",),
+        "assistantvocalrecordingengineer": ("engineer",),
+        "additionalvocalrecordingengineer": ("engineer",),
+    }
+)
+PERFORMER_ROLES.update(
+    {
+        "bassvocal",
+        "uprightbass",
+        "drumkit",
+        "additionaldrums",
+        "piccolo",
+        "bassclarinet",
+        "musicalensemble",
+        "chamberensemble",
+        "baritonevocalist",
+        "contraltovocalist",
+        "mezzosopranovocalist",
+        "bassbaritonevocalist",
+        "bassbaritone",
+        "contralto",
+        "countertenor",
+        "sopranosolo",
+        "lute",
+        "tabla",
+        "tabladrums",
+        "tambura",
+        "scratches",
+        "narrator",
+        "concertmaster",
+        "sequencerprogrammer",
+        "ondesmartenot",
+    }
+)
+KNOWN_ROLES = ARTIST_CREDIT_ROLES | ROLE_TAGS.keys() | PERFORMER_ROLES
 
 
 def text(value) -> str | None:
@@ -416,6 +472,20 @@ def name_key(value: str) -> str:
     return " ".join("".join(c for c in value if not unicodedata.combining(c)).split())
 
 
+def contributor_name(value) -> str | None:
+    name = text(value)
+    if name is None or name_key(name) in {
+        "unknown",
+        "n/a",
+        "n.a.",
+        "not applicable",
+        "spoken word",
+        "spoken words",
+    }:
+        return None
+    return name
+
+
 def artist_credit(main: list[str], featured: list[str]) -> str:
     featured = unique_names(featured)
     featured_keys = {name_key(n) for n in featured}
@@ -428,16 +498,18 @@ def artist_credit(main: list[str], featured: list[str]) -> str:
 def structured_artists(entries) -> tuple[list[str], list[str]]:
     main, featured = [], []
     for entry in entries or []:
-        if not isinstance(entry, dict) or not text(entry.get("name")):
+        if not isinstance(entry, dict) or not (
+            name := contributor_name(entry.get("name"))
+        ):
             continue
         roles = entry.get("roles") or []
         if isinstance(roles, str):
             roles = [roles]
         keys = {role_key(r) for r in roles if isinstance(r, str)}
         if "featuredartist" in keys:
-            featured.append(entry["name"])
+            featured.append(name)
         elif not keys or "mainartist" in keys:
-            main.append(entry["name"])
+            main.append(name)
     featured_keys = {name_key(n) for n in featured}
     return (
         unique_names(n for n in main if name_key(n) not in featured_keys),
@@ -475,8 +547,12 @@ def contributor_credits(
     credits: dict[str, list[str]] = {}
     if not isinstance(raw, str):
         return credits
-    anchors = sorted(unique_names(known_names), key=len, reverse=True)
-    corroborated_artists = {name_key(n) for n in unique_names(artist_names)}
+    anchors = sorted(
+        unique_names(map(contributor_name, known_names)), key=len, reverse=True
+    )
+    corroborated_artists = {
+        name_key(n) for n in unique_names(map(contributor_name, artist_names))
+    }
     # Protect structured names that themselves contain Qobuz's credit separator.
     protected = raw
     replacements = {}
@@ -490,7 +566,8 @@ def contributor_credits(
                 flags=re.IGNORECASE,
             )
             replacements[marker] = name
-    dangling_name = False
+    bare_names = 0
+    last_bare_name = ""
     established_credit = False
     segments = _CREDIT_SEPARATOR.split(protected)
     for separator, segment in zip(["", *segments[1::2]], segments[::2]):
@@ -512,17 +589,24 @@ def contributor_credits(
                 anchored, boundary = candidate, size
                 break
         if "," not in segment:
-            dangling_name = bool(segment)
+            bare_names = (
+                bare_names + 1 if segment and separator == " - " else int(bool(segment))
+            )
+            last_bare_name = segment
             logger.debug("Unparsed Qobuz contributor credit: %s", segment)
             continue
-        ambiguous = dangling_name and separator == " - " and not anchored
+        ambiguous = bare_names > 0 and separator == " - " and not anchored
         # An inline dash can be part of a name. Require an established credit
-        # list before recovering roles that follow a bare name.
-        if ambiguous and not established_credit:
-            dangling_name = False
+        # list, or a conductor explicitly credited after a list of ensembles.
+        after_ensembles = (
+            bare_names >= 2
+            and _GROUP_NAME.search(name_key(last_bare_name)) is not None
+            and role_key(parts[1]) == "conductor"
+        )
+        bare_names = 0
+        if ambiguous and not (established_credit or after_ensembles):
             logger.debug("Unparsed Qobuz contributor credit: %s", segment)
             continue
-        dangling_name = False
         if anchored:
             name = anchored
             roles = parts[boundary:]
@@ -549,17 +633,22 @@ def contributor_credits(
                 (known for known in anchors if name_key(name) == name_key(known)),
                 name,
             )
-        if not name:
+        if not (name := contributor_name(name)):
             continue
-        unknown_roles = any(role_key(role) not in KNOWN_ROLES for role in roles)
-        if ambiguous and (unknown_roles or name_key(name) in {"n/a", "spoken words"}):
+        role_keys = [role_key(role) for role in roles]
+        if ambiguous and any(key not in KNOWN_ROLES for key in role_keys):
             logger.debug("Unparsed Qobuz contributor credit: %s", segment)
             continue
         established_credit = True
-        for role in roles:
-            key = role_key(role)
+        for role, key in zip(roles, role_keys):
             if key not in ROLE_TAGS and key not in PERFORMER_ROLES:
                 logger.debug("Unmapped Qobuz contributor role: %s (%s)", role, name)
+                continue
+            if (
+                key in {"mainartist", "featuredartist"}
+                and role_keys[0] not in ARTIST_CREDIT_ROLES
+            ):
+                # A contributor role alone does not establish an artist credit.
                 continue
             if key == "mainartist" and role.strip().casefold() != "mainartist":
                 # Legacy "Main Artist" credits can include engineers and writers.
@@ -569,7 +658,10 @@ def contributor_credits(
                 continue
             if (
                 key in {"mainartist", "featuredartist"}
-                and (ambiguous or unknown_roles)
+                and (
+                    ambiguous
+                    or any(value not in ARTIST_CREDIT_ROLES for value in role_keys)
+                )
                 and name_key(name) not in corroborated_artists
             ):
                 # Preserve engineering/writing credits without promoting an

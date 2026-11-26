@@ -7,6 +7,9 @@ import logging
 import re
 import time
 from collections import OrderedDict
+from collections.abc import Callable
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import List, Optional
 
 import aiohttp
@@ -179,9 +182,10 @@ class QobuzClient(Client):
     def __init__(self, config: Config):
         self.logged_in = False
         self.config = config
-        self.rate_limiter = self.get_rate_limiter(
-            config.session.downloads.requests_per_minute,
-        )
+        rpm = config.session.downloads.requests_per_minute
+        self._request_interval = 60 / rpm if rpm > 0 else 0
+        self._next_request = 0.0
+        self._request_lock = asyncio.Lock()
         self.secret: Optional[str] = None
         self._media_session: aiohttp.ClientSession | None = None
 
@@ -490,23 +494,26 @@ class QobuzClient(Client):
         quality: int,
         secret: str,
     ) -> tuple[int, dict]:
-        quality = self.get_quality(quality)
-        unix_ts = time.time()
-        r_sig = f"trackgetFileUrlformat_id{quality}intentstreamtrack_id{track_id}{unix_ts}{secret}"
-        r_sig_hashed = hashlib.md5(r_sig.encode("utf-8")).hexdigest()
-        params = {
-            "request_ts": unix_ts,
-            "request_sig": r_sig_hashed,
-            "track_id": track_id,
-            "format_id": quality,
-            "intent": "stream",
-        }
+        format_id = self.get_quality(quality)
+
+        def params():
+            timestamp = time.time()
+            raw = f"trackgetFileUrlformat_id{format_id}intentstreamtrack_id{track_id}{timestamp}{secret}"
+            return {
+                "request_ts": timestamp,
+                "request_sig": hashlib.md5(raw.encode()).hexdigest(),
+                "track_id": track_id,
+                "format_id": format_id,
+                "intent": "stream",
+            }
+
         return await self._api_request("track/getFileUrl", params)
 
     async def get_lyrics(self, track_id: str) -> Lyrics | None:
         """Fetch Qobuz's original lyrics through its signed two-step endpoint."""
         if not self.logged_in or not self.secret:
             raise RuntimeError("Log in to Qobuz before requesting lyrics")
+        await self._wait_for_api_slot()
         timestamp = str(int(time.time()))
         raw = f"tracklyricsUrltrack_id{track_id}{timestamp}{self.secret}"
         params = {
@@ -515,20 +522,20 @@ class QobuzClient(Client):
             "request_ts": timestamp,
             "request_sig": hashlib.md5(raw.encode()).hexdigest(),
         }
-        # Waiting for the API rate limit must not consume the network timeout.
-        async with self.rate_limiter:
-            async with self.session.get(
-                f"{QOBUZ_BASE_URL}/track/lyricsUrl",
-                params=params,
-                timeout=aiohttp.ClientTimeout(total=30),
-            ) as response:
-                if response.status in {403, 404}:
-                    return None
-                if response.status != 200:
-                    raise RuntimeError(
-                        f"Qobuz lyrics lookup returned HTTP {response.status}"
-                    )
-                result = await response.json(content_type=None)
+        async with self.session.get(
+            f"{QOBUZ_BASE_URL}/track/lyricsUrl",
+            params=params,
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as response:
+            if response.status in {403, 404}:
+                return None
+            if response.status == 429:
+                self.defer_rate_limited(response.headers.get("Retry-After"))
+            if response.status != 200:
+                raise RuntimeError(
+                    f"Qobuz lyrics lookup returned HTTP {response.status}"
+                )
+            result = await response.json(content_type=None)
         url = result.get("lyrics_url")
         if not url:
             return None
@@ -539,33 +546,65 @@ class QobuzClient(Client):
             async with session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as r:
                 if r.status in {403, 404}:
                     return None
+                if r.status == 429:
+                    self.defer_rate_limited(r.headers.get("Retry-After"))
                 if r.status != 200:
                     raise RuntimeError(
                         f"Qobuz lyrics document returned HTTP {r.status}"
                     )
                 return parse_qobuz_lyrics(await r.json(content_type=None))
 
-    async def _api_request(self, epoint: str, params: dict) -> tuple[int, dict]:
+    async def _wait_for_api_slot(self):
+        loop = asyncio.get_running_loop()
+        async with self._request_lock:
+            # A concurrent response can extend the deadline while we wait.
+            while (delay := self._next_request - loop.time()) > 0:  # noqa: ASYNC110
+                await asyncio.sleep(delay)
+            self._next_request = loop.time() + self._request_interval
+
+    def defer_rate_limited(self, retry_after: str | None):
+        delay = max(1.0, self._request_interval)
+        if retry_after:
+            value = retry_after.strip()
+            try:
+                if value.isascii() and value.isdecimal():
+                    delay = float(int(value))
+                else:
+                    date = parsedate_to_datetime(value)
+                    if date.tzinfo is None:
+                        date = date.replace(tzinfo=timezone.utc)
+                    delay = max(0, (date - datetime.now(timezone.utc)).total_seconds())
+            except (ValueError, OverflowError, TypeError):
+                delay = max(1.0, self._request_interval)
+        self._next_request = max(
+            self._next_request, asyncio.get_running_loop().time() + delay
+        )
+
+    async def _api_request(
+        self, epoint: str, params: dict | Callable[[], dict]
+    ) -> tuple[int, dict]:
         """Make a request to the API.
         returns: status code, json parsed response
         """
         url = f"{QOBUZ_BASE_URL}/{epoint}"
         logger.debug("Qobuz API request: %s", epoint)
-        async with self.rate_limiter:
-            async with self.session.get(
-                url,
-                params=params,
-                allow_redirects=False,
-                timeout=aiohttp.ClientTimeout(total=30),
-            ) as response:
-                try:
-                    return response.status, await response.json()
-                except (aiohttp.ContentTypeError, ValueError):
-                    if response.status != 200:
-                        return response.status, {"message": f"HTTP {response.status}"}
-                    raise aiohttp.ClientPayloadError(
-                        "Qobuz returned an invalid API response"
-                    ) from None
+        await self._wait_for_api_slot()
+        async with self.session.get(
+            url,
+            params=params() if callable(params) else params,
+            allow_redirects=False,
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as response:
+            if response.status == 429:
+                self.defer_rate_limited(response.headers.get("Retry-After"))
+            try:
+                return response.status, await response.json()
+            except (aiohttp.ContentTypeError, ValueError):
+                if response.status != 200:
+                    return response.status, {"message": f"HTTP {response.status}"}
+                raise aiohttp.ClientPayloadError(
+                    "Qobuz returned an invalid API response"
+                ) from None
 
     @staticmethod
     def get_quality(quality: int):

@@ -112,12 +112,18 @@ class BasicDownloadable(Downloadable):
         self.url = url
         self.extension = extension
         self._size = None
+        self.content_length: int | None = None
         self.source: str = source or "Unknown"
 
     async def _download(self, path: str, callback):
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=60)
         async with self.session.get(self.url, timeout=timeout) as response:
             response.raise_for_status()
+            self.content_length = (
+                response.content_length
+                if response.headers.get("Content-Encoding", "identity") == "identity"
+                else None
+            )
             received = 0
             async with aiofiles.open(path, "wb") as output:
                 try:
@@ -128,12 +134,7 @@ class BasicDownloadable(Downloadable):
                 except aiohttp.ClientPayloadError as exc:
                     if self.source != "qobuz":
                         raise
-                    expected = response.content_length
-                    if (
-                        response.headers.get("Content-Encoding", "identity")
-                        != "identity"
-                    ):
-                        expected = None
+                    expected = self.content_length
                     count = (
                         f"{received} of {expected}"
                         if expected is not None

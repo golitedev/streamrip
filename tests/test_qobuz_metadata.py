@@ -460,6 +460,60 @@ def test_inline_credit_list_recovers_roles_after_roleless_entries():
     }
 
 
+def test_verified_extended_credits_are_written_to_flac(tmp_path):
+    resp = copy.deepcopy(BASE)
+    resp["composer"] = {"name": "Spoken Word"}
+    resp["performers"] = (
+        "Dietrich Fischer-Dieskau, MainArtist, BaritoneVocalist - Bennie Maupin, Bass Clarinet - "
+        "Alla Rakha, Tabla - DJ Boy Wonder, Scratches - Domenico Oliva, Librettist - "
+        "Bob Beldon, Re-Issue Producer - Joe Black, CompilationProducer - "
+        "Bob Ludwig, Digital Masterer - Richard Bock, Produced & Engineered by - "
+        "Unknown, Producer - N/A, Lyricist"
+    )
+    path = tmp_path / "credits.flac"
+    shutil.copyfile("tests/silence.flac", path)
+    FLAC(path).delete()
+    asyncio.run(tag_file(str(path), metadata(resp), None, verify=True))
+    tags = FLAC(path)
+    assert "Dietrich Fischer-Dieskau" not in tags.get("artists", [])
+    assert tags["performer"] == [
+        "Dietrich Fischer-Dieskau (BaritoneVocalist)",
+        "Bennie Maupin (Bass Clarinet)",
+        "Alla Rakha (Tabla)",
+        "DJ Boy Wonder (Scratches)",
+    ]
+    assert tags["librettist"] == ["Domenico Oliva"]
+    assert tags["producer"] == ["Bob Beldon", "Joe Black", "Richard Bock"]
+    assert tags["reissueproducer"] == ["Bob Beldon"]
+    assert tags["compilationproducer"] == ["Joe Black"]
+    assert tags["engineer"] == ["Bob Ludwig", "Richard Bock"]
+    assert tags["masteringengineer"] == ["Bob Ludwig"]
+    assert "composer" not in tags and "lyricist" not in tags
+
+
+def test_conductor_after_leading_ensembles_is_restored():
+    raw = (
+        "Wiener Singverein - Chicago Symphony Orchestra - Sir Georg Solti, Conductor - "
+        "Gustav Mahler, Composer"
+    )
+    assert contributor_credits(raw) == {
+        "conductor": ["Sir Georg Solti"],
+        "composer": ["Gustav Mahler"],
+    }
+    assert contributor_credits("Unknown - Stage - Name, Conductor") == {}
+
+
+def test_new_role_boundary_preserves_display_artist_selection():
+    assert contributor_credits(
+        "Yuja Wang, Piano, MainArtist - Cécile Lartigau, OndesMartenot, MainArtist",
+        ["Yuja Wang", "Cécile Lartigau"],
+        artist_names=["Yuja Wang", "Cécile Lartigau"],
+    ) == {
+        "main": ["Yuja Wang"],
+        "performer": ["Yuja Wang (Piano)", "Cécile Lartigau (OndesMartenot)"],
+    }
+
+
 def test_structured_featured_precedence():
     assert structured_artists(
         [

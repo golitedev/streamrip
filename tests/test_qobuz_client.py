@@ -1,7 +1,10 @@
+import asyncio
 import hashlib
 import json
 import logging
 import os
+import time
+from email.utils import formatdate
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -13,14 +16,18 @@ from util import arun
 from streamrip.client.downloadable import BasicDownloadable
 from streamrip.client.qobuz import QobuzClient
 from streamrip.config import Config
+from streamrip.db import Database, Dummy
 from streamrip.exceptions import AuthenticationError, MissingCredentialsError
+from streamrip.media.album import PendingAlbum
 from streamrip.media.artwork import (
     artwork_session,
     download_artwork,
     remove_artwork_tempdirs,
 )
 from streamrip.media.track import PendingTrack
-from streamrip.metadata import AlbumMetadata, Covers
+from streamrip.metadata import AlbumMetadata, Covers, TrackMetadata
+from streamrip.metadata.tagger import Container
+from streamrip.progress import Handle
 
 logger = logging.getLogger("streamrip")
 
@@ -66,11 +73,19 @@ async def test_qobuz_login_does_not_echo_credentials(caplog):
     assert client.session.closed
 
 
-async def test_qobuz_initial_lookup_retries_and_failed_head_does_not_block_get(
-    tmp_path, make_flac, caplog
+async def test_qobuz_initial_lookup_retries_and_progress_uses_audio_get(
+    tmp_path, make_flac, caplog, monkeypatch
 ):
     source, _, _ = make_flac()
     methods = []
+    totals = []
+    updates = []
+    monkeypatch.setattr(
+        "streamrip.media.track.get_progress_callback",
+        lambda enabled, total, desc: Handle(
+            updates.append, lambda: None, totals.append
+        ),
+    )
 
     async def audio(request):
         methods.append(request.method)
@@ -124,7 +139,9 @@ async def test_qobuz_initial_lookup_retries_and_failed_head_does_not_block_get(
         client._request_file_url.assert_not_awaited()
         with caplog.at_level(logging.INFO, logger="streamrip"):
             await track.rip()
-        assert methods == ["HEAD", "GET"]
+        assert methods == ["GET"]
+        assert totals == [source.stat().st_size]
+        assert sum(updates) == totals[0]
         assert [call.args[1] for call in client._request_file_url.await_args_list] == [
             3,
             3,
@@ -143,6 +160,103 @@ async def test_qobuz_initial_lookup_retries_and_failed_head_does_not_block_get(
         await client.close()
         await runner.cleanup()
     assert client.session.closed and assets.closed
+
+
+async def test_qobuz_requests_are_spaced_and_share_rate_limit_cooldown(monkeypatch):
+    loop = asyncio.get_running_loop()
+    received = []
+
+    async def api(request):
+        received.append((request.path, loop.time()))
+        if request.path == "/limited":
+            return web.json_response({}, status=429, headers={"Retry-After": "1"})
+        if request.path == "/track/getFileUrl":
+            timestamp = request.query["request_ts"]
+            raw = f"trackgetFileUrlformat_id6intentstreamtrack_id123{timestamp}test-secret"
+            assert request.query["request_sig"] == hashlib.md5(raw.encode()).hexdigest()
+            assert time.time() - float(timestamp) < 0.9
+        return web.json_response({})
+
+    app = web.Application()
+    app.router.add_get("/{path:.*}", api)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    host, port = runner.addresses[0]
+    monkeypatch.setattr(
+        "streamrip.client.qobuz.QOBUZ_BASE_URL", f"http://{host}:{port}"
+    )
+    config = Config.defaults()
+    config.session.downloads.requests_per_minute = 1200
+    client = QobuzClient(config)
+    client.session = await client.get_session()
+    try:
+        assert (await client._api_request("limited", {}))[0] == 429
+        responses = await asyncio.gather(
+            client._request_file_url("123", 2, "test-secret"),
+            client._api_request("album/get", {}),
+        )
+        assert [status for status, _ in responses] == [200, 200]
+        assert [path for path, _ in received] == [
+            "/limited",
+            "/track/getFileUrl",
+            "/album/get",
+        ]
+        assert received[1][1] - received[0][1] >= 0.95
+        assert received[2][1] - received[1][1] >= 0.035
+    finally:
+        await client.close()
+        await runner.cleanup()
+
+
+async def test_qobuz_cooldown_accepts_http_date_and_never_shortens_deadline():
+    client = QobuzClient(Config.defaults())
+    loop = asyncio.get_running_loop()
+    client.defer_rate_limited(formatdate(time.time() + 10, usegmt=True))
+    deadline = client._next_request
+    assert 8 <= deadline - loop.time() <= 10
+    client.defer_rate_limited("invalid header")
+    client.defer_rate_limited("1")
+    assert client._next_request == deadline
+
+
+@pytest.mark.parametrize(
+    "case", ["complete", "missing", "partial", "unstreamable", "duplicate"]
+)
+async def test_qobuz_album_uses_complete_embedded_track_metadata(tmp_path, case):
+    raw = json.loads(
+        await asyncio.to_thread(Path("tests/qobuz_track_resp.json").read_text)
+    )
+    track_id = str(raw["id"])
+    embedded = {key: value for key, value in raw.items() if key != "album"}
+    items = [embedded]
+    if case == "missing":
+        items.clear()
+    elif case == "partial":
+        del embedded["audio_info"]
+    elif case == "unstreamable":
+        embedded["streamable"] = False
+    elif case == "duplicate":
+        items.append(embedded | {"title": "Ambiguous title"})
+    response = raw["album"] | {"track_ids": [int(track_id)], "tracks": {"items": items}}
+    config = Config.defaults()
+    config.session.downloads.folder = str(tmp_path)
+    client = QobuzClient(config)
+    client.get_metadata = AsyncMock(side_effect=[response, raw])
+    album = await PendingAlbum(
+        str(response["id"]), client, config, Database(Dummy(), Dummy())
+    ).resolve()
+    resolved = await album.tracks[0].resolve()
+    calls = [call.args for call in client.get_metadata.await_args_list]
+    assert calls == [(str(response["id"]), "album")] + (
+        [] if case == "complete" else [(track_id, "track")]
+    )
+    expected = TrackMetadata.from_qobuz(album.meta, raw)
+    assert resolved.meta.info == expected.info
+    assert Container.FLAC.get_tag_pairs(resolved.meta) == Container.FLAC.get_tag_pairs(
+        expected
+    )
 
 
 async def test_qobuz_artwork_uses_unauthenticated_media_session(tmp_path):

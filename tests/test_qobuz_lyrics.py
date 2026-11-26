@@ -1,5 +1,4 @@
 import asyncio
-import contextlib
 import hashlib
 import json
 import shutil
@@ -171,7 +170,6 @@ async def test_signed_api_and_cdn_do_not_share_credentials(
     client = QobuzClient(config)
     client.secret = "test-secret"
     client.logged_in = True
-    client.rate_limiter = contextlib.nullcontext()
     try:
         async with aiohttp.ClientSession(
             headers={"X-User-Auth-Token": "account-token", "X-App-Id": "app"}

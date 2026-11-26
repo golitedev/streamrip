@@ -10,6 +10,7 @@ from .covers import Covers
 from .qobuz import (
     artist_credit,
     availability_date,
+    contributor_name,
     corroborates_group_credit,
     description_text,
     name_key,
@@ -157,7 +158,7 @@ class AlbumMetadata:
         _copyright = resp.get("copyright", "")
 
         main, featured = structured_artists(resp.get("artists"))
-        primary = text(safe_get(resp, "artist", "name"))
+        primary = contributor_name(safe_get(resp, "artist", "name"))
         if not main:
             main = (
                 [primary]
@@ -178,7 +179,7 @@ class AlbumMetadata:
         albumartist = artist_credit(main, featured) or "Unknown Artist"
         albumartists = unique_names([*main, *featured])
 
-        albumcomposer = text(safe_get(resp, "composer", "name"))
+        albumcomposer = contributor_name(safe_get(resp, "composer", "name"))
         _label = resp.get("label")
         if isinstance(_label, dict):
             _label = _label.get("name")

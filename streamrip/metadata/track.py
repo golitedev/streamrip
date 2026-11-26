@@ -10,6 +10,7 @@ from .qobuz import (
     artist_credit,
     availability_date,
     contributor_credits,
+    contributor_name,
     name_key,
     release_date,
     replaygain_tags,
@@ -70,10 +71,10 @@ class TrackMetadata:
         if work is not None and work not in title:
             title = f"{work}: {title}"
 
-        composer = text(safe_get(resp, "composer", "name"))
+        composer = contributor_name(safe_get(resp, "composer", "name"))
         tracknumber = typed(resp.get("track_number", 1), int)
         discnumber = typed(resp.get("media_number", 1), int)
-        primary = text(safe_get(resp, "performer", "name"))
+        primary = contributor_name(safe_get(resp, "performer", "name"))
         main, featured = structured_artists(resp.get("artists"))
         album_credit_names = album.qobuz_credit_names or album.albumartists
         credits = contributor_credits(

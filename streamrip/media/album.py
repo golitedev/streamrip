@@ -20,7 +20,7 @@ from ..filepath_utils import clean_filepath, disambiguated_name
 from ..integrity import FlacIntegrityError, file_identity, validate_flac
 from ..metadata import AlbumMetadata
 from ..metadata.tagger import qobuz_album_signature, qobuz_file_ids
-from ..metadata.util import get_album_track_ids
+from ..metadata.util import get_album_track_ids, safe_get
 from .artwork import artwork_session, download_artwork, relocate_artwork_tempdir
 from .booklet import download_booklets
 from .media import Media, Pending
@@ -29,6 +29,24 @@ from .track import PendingTrack
 
 logger = logging.getLogger("streamrip")
 _album_locks: WeakValueDictionary = WeakValueDictionary()
+
+
+def _qobuz_embedded_tracks(response: dict) -> dict[str, dict]:
+    items = safe_get(response, "tracks", "items")
+    if not isinstance(items, list):
+        return {}
+    embedded = {}
+    duplicates = set()
+    for item in items:
+        if not isinstance(item, dict) or item.get("id") is None:
+            continue
+        track_id = str(item["id"])
+        if track_id in embedded:
+            duplicates.add(track_id)
+        embedded[track_id] = item
+    for track_id in duplicates:
+        del embedded[track_id]
+    return embedded
 
 
 def _album_signatures(paths):
@@ -491,6 +509,9 @@ class PendingAlbum(Pending):
         tracklist = get_album_track_ids(self.client.source, resp)
         if recover:
             tracklist = list(dict.fromkeys(map(str, tracklist)))
+        embedded_tracks = (
+            _qobuz_embedded_tracks(resp) if self.client.source == "qobuz" else {}
+        )
         downloads = self.config.session.downloads
         folder_root = downloads.folder
         if downloads.source_subdirectories:
@@ -516,6 +537,7 @@ class PendingAlbum(Pending):
                 db=self.db,
                 cover_path=embed_cover,
                 check_download_history=not recover,
+                embedded_qobuz_track=embedded_tracks.get(str(id)),
             )
             for id in tracklist
         ]
