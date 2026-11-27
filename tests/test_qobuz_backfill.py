@@ -450,6 +450,68 @@ def test_recursive_backfill_limits_resume_and_rechecks_changed_albums(
     assert FLAC(file)["releasedate"] == ["1980"]
 
 
+@pytest.mark.parametrize(
+    ("schema_version", "include_before", "accepted"),
+    [(1, True, False), (2, False, False), (2, True, True)],
+)
+def test_recursive_backfill_applies_reviewed_flac_dates(
+    release, monkeypatch, schema_version, include_before, accepted
+):
+    folder, paths, client = release
+    date_tags = {
+        "date": ["1977-02-04"],
+        "year": ["1977"],
+        "originaldate": ["1977-02-04"],
+    }
+    original_files = {}
+    audio_digests = {}
+    for path in paths:
+        audio = FLAC(path)
+        for field in date_tags:
+            audio[field] = "1978"
+        audio.save()
+        original_files[path] = path.read_bytes()
+        audio_digests[path] = backfill._audio_digest(path, audio)
+
+    main = MagicMock()
+    main.__aenter__.return_value.get_logged_in_client = AsyncMock(return_value=client)
+    monkeypatch.setattr("streamrip.rip.cli.Main", lambda _: main)
+    runner = CliRunner()
+    output = folder.parent / "report"
+    command = [
+        "--config-path",
+        "tests/test_config.toml",
+        "backfill",
+        str(folder.parent),
+        "--recursive",
+        "--output-dir",
+        str(output),
+    ]
+    result = runner.invoke(rip, command)
+    assert result.exit_code == 0, result.output
+    plan_path = output / "backfill-plan.jsonl"
+    header, row = map(json.loads, plan_path.read_text().splitlines())
+    assert header["schema_version"] == 1
+    header["schema_version"] = schema_version
+    for change in row["changes"].values():
+        change["after"].update(date_tags)
+        if include_before:
+            change["before"].update(dict.fromkeys(date_tags, ["1978"]))
+    plan_path.write_text(json.dumps(header) + "\n" + json.dumps(row) + "\n")
+
+    result = runner.invoke(rip, [*command, "--apply"])
+    if accepted:
+        assert result.exit_code == 0, result.output
+        for path in paths:
+            audio = FLAC(path)
+            assert all(audio[field] == value for field, value in date_tags.items())
+            assert backfill._audio_digest(path, audio) == audio_digests[path]
+    else:
+        assert result.exit_code == 1, result.output
+        assert "Unexpected tag" in (output / "backfill-results.jsonl").read_text()
+        assert all(path.read_bytes() == data for path, data in original_files.items())
+
+
 async def test_recursive_backfill_resumes_after_cancellation_and_retries_catalog_errors(
     release,
 ):

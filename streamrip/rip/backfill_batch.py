@@ -38,6 +38,7 @@ RESULTS_FILENAME = "backfill-results.jsonl"
 _ALBUM_ERRORS = (OSError, RuntimeError, ValueError, MutagenError, sqlite3.Error)
 _CATALOG_ERRORS = (NonStreamableError, aiohttp.ClientError, asyncio.TimeoutError)
 _RECORD_ERRORS = (*_ALBUM_ERRORS, KeyError, TypeError)
+_REVIEWED_FLAC_DATE_FIELDS = {"date", "year", "originaldate"}
 
 
 def _write_line(stream, record):
@@ -381,7 +382,7 @@ def _booklet_paths(folder: Path, urls: dict) -> dict[Path, str]:
     return pending
 
 
-async def _apply_album(root, config, row, checkpoint, log):
+async def _apply_album(root, config, row, checkpoint, log, *, schema_version):
     folder = _path_within(root, row["folder"])
     target = (
         _path_within(root, row["rename_to"]) if row["rename_to"] is not None else None
@@ -413,7 +414,13 @@ async def _apply_album(root, config, row, checkpoint, log):
         changes = []
         for relative, change in row["changes"].items():
             file = by_path[relative]
-            if set(change["after"]) - set(_BACKFILL_FIELDS):
+            extra = change["after"].keys() - set(_BACKFILL_FIELDS)
+            if extra and (
+                schema_version != 2
+                or file.path.suffix.lower() != ".flac"
+                or extra - _REVIEWED_FLAC_DATE_FIELDS
+                or extra - change["before"].keys()
+            ):
                 raise ValueError("Unexpected tag in saved backfill")
             if any(
                 file.tags.get(key) != value for key, value in change["before"].items()
@@ -466,7 +473,8 @@ async def apply_recursive_plan(root: Path, output: Path, config):
     counts = Counter()
     with path.open(encoding="utf-8") as stream:
         header = json.loads(stream.readline())
-        if header.get("schema_version") != 1 or header.get("root") != str(root):
+        schema_version = header.get("schema_version")
+        if schema_version not in (1, 2) or header.get("root") != str(root):
             raise ValueError(
                 "Saved backfill plan belongs to a different library or version"
             )
@@ -500,7 +508,14 @@ async def apply_recursive_plan(root: Path, output: Path, config):
                             if previous.get("status") == "tags_applied"
                             else None
                         )
-                        await _apply_album(root, config, row, checkpoint, log)
+                        await _apply_album(
+                            root,
+                            config,
+                            row,
+                            checkpoint,
+                            log,
+                            schema_version=schema_version,
+                        )
                     except _RECORD_ERRORS as error:
                         checkpoint = results.get(relative, {})
                         record = (
