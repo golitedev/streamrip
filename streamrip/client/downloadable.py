@@ -47,8 +47,8 @@ async def fast_async_download(path, url, headers, callback):
     chunk_size: int = 2**17  # 131 KB
     counter = 0
     yield_every = 8  # 1 MB
-    with open(path, "wb") as file:  # noqa: ASYNC230 - legacy Deezer transfer.
-        with requests.get(  # noqa: ASYNC210 - legacy Deezer transfer.
+    with open(path, "wb") as file:  # noqa: ASYNC101 - legacy Deezer transfer.
+        with requests.get(  # noqa: ASYNC100 - legacy Deezer transfer.
             url,
             headers=headers,
             allow_redirects=True,

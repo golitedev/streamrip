@@ -208,7 +208,7 @@ async def validate_flac(
     path: str | Path,
     *,
     expected_duration: float | None = None,
-    timeout: float = 1800,  # noqa: ASYNC109 - caller budget; supports Python 3.10.
+    timeout: float = 1800,
     duration_tolerance: float = 3,
     repair: bool = True,
 ) -> FlacValidation:
