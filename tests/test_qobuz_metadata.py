@@ -290,7 +290,19 @@ def test_versions(title, version, expected):
         ),
         ("Jane, Producer, UnrecognizedRole", {"producer": ["Jane"]}),
         ("Jane, Main Artist, Engineer", {"engineer": ["Jane"]}),
-        ("Jane, MusicPublisher", {}),
+        ("Jane, MusicPublisher", {"publisher": ["Jane"]}),
+        (
+            "Eamon Murray, Bodhrán, Backing Vocals, Composer, Lyricist - Brian Finnegan, Tin Whistle",
+            {
+                "composer": ["Eamon Murray"],
+                "lyricist": ["Eamon Murray"],
+                "performer": [
+                    "Eamon Murray (Bodhrán)",
+                    "Eamon Murray (Backing Vocals)",
+                    "Brian Finnegan (Tin Whistle)",
+                ],
+            },
+        ),
         (
             "Jane, MainArtist - Guest, FeaturedArtist",
             {"main": ["Jane"], "featured": ["Guest"]},
@@ -395,6 +407,22 @@ def test_advisory(warning, expected):
     assert meta.itunesadvisory == expected
     assert meta.info.explicit == (warning is True)
     assert meta.isrc is None
+
+
+def test_qobuz_album_version_and_composer_placeholder():
+    response = copy.deepcopy(BASE)
+    raw_album = response["album"]
+    raw_album.update(composer={"name": "Various Composers"}, version="Deluxe Edition")
+    track = metadata(response)
+    tags = dict(Container.FLAC.get_tag_pairs(track))
+    assert "ALBUMCOMPOSER" not in tags
+    assert tags["ALBUMVERSION"] == "Deluxe Edition"
+    assert track.album.album.endswith("(Deluxe Edition)")
+    raw_album["composer"]["name"] = "Named Composer"
+    assert (
+        dict(Container.FLAC.get_tag_pairs(metadata(response)))["ALBUMCOMPOSER"]
+        == "Named Composer"
+    )
 
 
 @pytest.mark.parametrize(

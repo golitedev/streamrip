@@ -27,7 +27,7 @@ def test_album_metadata_qobuz():
     assert m.genre == ["Rock"]
     assert not m.covers.empty()
 
-    assert m.albumcomposer == "Various Composers"
+    assert m.albumcomposer is None
     assert m.comment is None
     assert m.compilation is None
     assert (

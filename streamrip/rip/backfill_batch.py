@@ -21,12 +21,14 @@ from ..media.album import plan_album_folder_rename
 from ..media.booklet import download_booklet_files, missing_booklets
 from ..metadata.backfill import (
     _BACKFILL_FIELDS,
+    SIDECAR_BACKFILL_FIELDS,
     BackfillChange,
     apply_backfill,
     backfill_audio_paths,
     check_rename_destination,
     find_album_folders,
     optional_file_version,
+    plan_sidecar_backfill,
     prepare_backfill,
     read_backfill_folder,
 )
@@ -73,21 +75,36 @@ async def _plan_album(
     rename_folder,
     metadata_json,
     booklets,
+    from_sidecar=False,
 ):
     album_id, files = await asyncio.to_thread(read_backfill_folder, folder)
     archive_path = folder / FILENAME
     archive_version = (
         await asyncio.to_thread(optional_file_version, archive_path)
-        if metadata_json
+        if metadata_json or from_sidecar
         else None
     )
-    plan = await prepare_backfill(
-        client,
-        album_id,
-        files,
-        album_artists=album_artists or rename_folder,
-        metadata_folder=folder if metadata_json else None,
-    )
+    if from_sidecar:
+        plan = await asyncio.to_thread(
+            plan_sidecar_backfill,
+            folder,
+            album_id,
+            files,
+            exclude=config.session.metadata.exclude,
+        )
+        if (
+            await asyncio.to_thread(optional_file_version, archive_path)
+            != archive_version
+        ):
+            raise ValueError(f"Metadata sidecar changed while planning: {archive_path}")
+    else:
+        plan = await prepare_backfill(
+            client,
+            album_id,
+            files,
+            album_artists=album_artists or rename_folder,
+            metadata_folder=folder if metadata_json else None,
+        )
     target = None
     if rename_folder:
         _, rendered = await asyncio.to_thread(
@@ -127,6 +144,7 @@ async def _plan_album(
         "archive": archive.document() if archive is not None else None,
         "archive_version": archive_version,
         "booklets": pdfs,
+        **({"missing_track_ids": list(plan.missing_track_ids)} if from_sidecar else {}),
     }
 
 
@@ -203,7 +221,7 @@ def _check_planned_rename(
     destination_parents.update(destination.parents)
 
 
-def _publish_plan(db, path: Path, root: Path, folders: list[Path]):
+def _publish_plan(db, path: Path, root: Path, folders: list[Path], *, schema_version=1):
     counts = Counter()
     album_folders = set(folders) - {root}
     destinations: set[Path] = set()
@@ -212,7 +230,12 @@ def _publish_plan(db, path: Path, root: Path, folders: list[Path]):
         staged = Path(staging) / PLAN_FILENAME
         with staged.open("w", encoding="utf-8") as stream:
             _write_line(
-                stream, {"schema_version": 1, "root": str(root), "albums": len(folders)}
+                stream,
+                {
+                    "schema_version": schema_version,
+                    "root": str(root),
+                    "albums": len(folders),
+                },
             )
             for folder in folders:
                 relative = str(folder.relative_to(root))
@@ -234,6 +257,9 @@ def _publish_plan(db, path: Path, root: Path, folders: list[Path]):
                         record = {"status": "skipped", "message": str(error)}
                 _write_line(stream, {"folder": relative, **record})
                 counts[record["status"]] += 1
+                counts["missing_track_responses"] += len(
+                    record.get("missing_track_ids", ())
+                )
             os.fsync(stream.fileno())
         if os.path.lexists(path):
             raise ValueError(f"Backfill plan already exists: {path}")
@@ -243,6 +269,11 @@ def _publish_plan(db, path: Path, root: Path, folders: list[Path]):
         f"{counts['skipped']} skipped, {counts['failed']} failed."
     )
     click.echo(f"Saved {path}")
+    if counts["missing_track_responses"]:
+        click.echo(
+            f"Dedicated metadata missing for {counts['missing_track_responses']} tracks. "
+            "See missing_track_ids in the saved plan."
+        )
 
 
 async def save_recursive_plan(
@@ -256,6 +287,7 @@ async def save_recursive_plan(
     metadata_json,
     booklets,
     limit: int | None = None,
+    from_sidecar: bool = False,
 ):
     path = output / PLAN_FILENAME
     if os.path.lexists(path):
@@ -267,6 +299,11 @@ async def save_recursive_plan(
         booklets=booklets,
     )
     settings = {"schema_version": 1, "root": str(root), **options}
+    if from_sidecar:
+        options["from_sidecar"] = True
+        settings.update(
+            from_sidecar=True, exclude=sorted(config.session.metadata.exclude)
+        )
     if rename_folder:
         filepaths = config.session.filepaths
         settings.update(
@@ -298,7 +335,7 @@ async def save_recursive_plan(
                 signature = await asyncio.to_thread(
                     _planning_signature,
                     folder,
-                    metadata_json=metadata_json,
+                    metadata_json=metadata_json or from_sidecar,
                     booklets=booklets,
                 )
                 attempts = 0
@@ -314,7 +351,7 @@ async def save_recursive_plan(
                 if at_limit:
                     remaining += 1
                     continue
-                if client is None:
+                if client is None and not from_sidecar:
                     client = await get_client()
                 try:
                     record = await _plan_album(client, folder, root, config, **options)
@@ -344,7 +381,7 @@ async def save_recursive_plan(
             )
             click.echo(f"Progress saved in {checkpoint}. Rerun to continue.")
             return
-        _publish_plan(db, path, root, folders)
+        _publish_plan(db, path, root, folders, schema_version=3 if from_sidecar else 1)
 
 
 def _read_results(stream) -> dict:
@@ -384,6 +421,18 @@ def _booklet_paths(folder: Path, urls: dict) -> dict[Path, str]:
 
 async def _apply_album(root, config, row, checkpoint, log, *, schema_version):
     folder = _path_within(root, row["folder"])
+    if schema_version == 3:
+        if (
+            row["rename_to"] is not None
+            or row["archive"] is not None
+            or row["booklets"]
+        ):
+            raise ValueError("Sidecar plans can only fill empty FLAC tags.")
+        version = await asyncio.to_thread(optional_file_version, folder / FILENAME)
+        if version is None or version != row["archive_version"]:
+            raise ValueError(
+                f"Metadata sidecar changed since planning: {folder / FILENAME}"
+            )
     target = (
         _path_within(root, row["rename_to"]) if row["rename_to"] is not None else None
     )
@@ -414,14 +463,34 @@ async def _apply_album(root, config, row, checkpoint, log, *, schema_version):
         changes = []
         for relative, change in row["changes"].items():
             file = by_path[relative]
-            extra = change["after"].keys() - set(_BACKFILL_FIELDS)
-            if extra and (
-                schema_version != 2
-                or file.path.suffix.lower() != ".flac"
-                or extra - _REVIEWED_FLAC_DATE_FIELDS
-                or extra - change["before"].keys()
-            ):
-                raise ValueError("Unexpected tag in saved backfill")
+            if schema_version == 3:
+                if (
+                    file.path.suffix.lower() != ".flac"
+                    or change["after"].keys() - SIDECAR_BACKFILL_FIELDS
+                    or change["after"].keys() != change["before"].keys()
+                    or any(
+                        not isinstance(value, list)
+                        or not value
+                        or any(not isinstance(v, str) or not v.strip() for v in value)
+                        for value in change["after"].values()
+                    )
+                    or any(
+                        any(v.strip() for v in file.tags.get(key, ()))
+                        for key in change["after"]
+                    )
+                ):
+                    raise ValueError(
+                        f"Sidecar backfill may only fill empty FLAC tags: {file.path}"
+                    )
+            else:
+                extra = change["after"].keys() - set(_BACKFILL_FIELDS)
+                if extra and (
+                    schema_version != 2
+                    or file.path.suffix.lower() != ".flac"
+                    or extra - _REVIEWED_FLAC_DATE_FIELDS
+                    or extra - change["before"].keys()
+                ):
+                    raise ValueError("Unexpected tag in saved backfill")
             if any(
                 file.tags.get(key) != value for key, value in change["before"].items()
             ):
@@ -474,7 +543,7 @@ async def apply_recursive_plan(root: Path, output: Path, config):
     with path.open(encoding="utf-8") as stream:
         header = json.loads(stream.readline())
         schema_version = header.get("schema_version")
-        if schema_version not in (1, 2) or header.get("root") != str(root):
+        if schema_version not in (1, 2, 3) or header.get("root") != str(root):
             raise ValueError(
                 "Saved backfill plan belongs to a different library or version"
             )

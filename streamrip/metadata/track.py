@@ -58,12 +58,14 @@ class TrackMetadata:
     qobuz_track_originaldate: str | None = None
 
     @classmethod
-    def from_qobuz(cls, album: AlbumMetadata, resp: dict) -> TrackMetadata | None:
+    def from_qobuz(
+        cls, album: AlbumMetadata, resp: dict, *, allow_unstreamable: bool = False
+    ) -> TrackMetadata | None:
         title = typed(resp["title"].strip(), str)
         isrc = text(resp.get("isrc"))
         streamable = typed(resp.get("streamable", False), bool)
 
-        if not streamable:
+        if not streamable and not allow_unstreamable:
             return None
 
         title = with_version(title, resp.get("version"))

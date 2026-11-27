@@ -28,6 +28,8 @@ from ..media.booklet import download_booklets, missing_booklets
 from ..metadata.backfill import (
     apply_backfill,
     check_rename_destination,
+    optional_file_version,
+    plan_sidecar_backfill,
     prepare_backfill,
     read_backfill_folder,
 )
@@ -501,6 +503,11 @@ async def id(ctx, source, media_type, id):
     help="Create or complete the Qobuz album metadata sidecar.",
 )
 @click.option(
+    "--from-sidecar",
+    is_flag=True,
+    help="Fill empty FLAC tags from local qobuz-metadata.json files without network access.",
+)
+@click.option(
     "--booklets",
     is_flag=True,
     help="Download missing Qobuz PDF booklets.",
@@ -525,6 +532,7 @@ async def backfill(
     album_artists,
     rename_folder,
     metadata_json,
+    from_sidecar,
     booklets,
     recursive,
     limit,
@@ -538,16 +546,39 @@ async def backfill(
         raise click.UsageError("--recursive and --output-dir must be used together.")
     if limit is not None and (not recursive or apply):
         raise click.UsageError("--limit is only for recursive dry runs.")
+    if from_sidecar and any((album_artists, rename_folder, metadata_json, booklets)):
+        raise click.UsageError("--from-sidecar only fills empty tags.")
     folder = await asyncio.to_thread(folder.resolve)
     try:
         if recursive:
             output_dir = await asyncio.to_thread(output_dir.resolve)
             if apply:
-                if any((album_artists, rename_folder, metadata_json, booklets)):
+                if any(
+                    (
+                        album_artists,
+                        rename_folder,
+                        metadata_json,
+                        booklets,
+                        from_sidecar,
+                    )
+                ):
                     raise click.UsageError(
                         "Set backfill options when creating the recursive plan."
                     )
                 await apply_recursive_plan(folder, output_dir, config)
+            elif from_sidecar:
+                await save_recursive_plan(
+                    folder,
+                    output_dir,
+                    config,
+                    None,
+                    album_artists=False,
+                    rename_folder=False,
+                    metadata_json=False,
+                    booklets=False,
+                    limit=limit,
+                    from_sidecar=True,
+                )
             else:
                 config.session.database.downloads_enabled = False
                 config.session.database.failed_downloads_enabled = False
@@ -566,6 +597,31 @@ async def backfill(
                         )
             return
         album_id, files = await asyncio.to_thread(read_backfill_folder, folder)
+        if from_sidecar:
+            archive = folder / QOBUZ_METADATA_FILENAME
+            version = await asyncio.to_thread(optional_file_version, archive)
+            plan = await asyncio.to_thread(
+                plan_sidecar_backfill,
+                folder,
+                album_id,
+                files,
+                exclude=config.session.metadata.exclude,
+            )
+            _show_backfill_changes(folder, album_id, files, plan.changes)
+            if plan.missing_track_ids:
+                click.echo(
+                    f"Dedicated track metadata missing for {', '.join(plan.missing_track_ids)}."
+                )
+            if apply:
+                if await asyncio.to_thread(optional_file_version, archive) != version:
+                    raise ValueError(
+                        f"Metadata sidecar changed since planning: {archive}"
+                    )
+                await asyncio.to_thread(apply_backfill, folder, files, plan.changes)
+                click.echo(f"Updated {len(plan.changes)} tracks.")
+            else:
+                click.echo("Dry run. Use --apply to make these changes.")
+            return
         database = config.session.database
         index_path = database.downloads_path if database.downloads_enabled else None
         database.downloads_enabled = False
@@ -618,16 +674,7 @@ async def backfill(
                                     },
                                 )
 
-                click.echo(
-                    f"Qobuz release {album_id}. {len(changes)} of {len(files)} tracks need updates."
-                )
-                for change in changes:
-                    for key, value in change.tags.items():
-                        old = json.dumps(change.file.tags.get(key), ensure_ascii=False)
-                        new = json.dumps(value, ensure_ascii=False)
-                        click.echo(
-                            f"{change.file.path.relative_to(folder)}  {key.upper()}  {old} → {new}"
-                        )
+                _show_backfill_changes(folder, album_id, files, changes)
                 destination = target or folder
                 archive = plan.metadata_to_save
                 if archive is not None:
@@ -688,6 +735,19 @@ async def backfill(
         NonStreamableError,
     ) as error:
         raise click.ClickException(str(error)) from error
+
+
+def _show_backfill_changes(folder, album_id, files, changes):
+    click.echo(
+        f"Qobuz release {album_id}. {len(changes)} of {len(files)} tracks need updates."
+    )
+    for change in changes:
+        for key, value in change.tags.items():
+            old = json.dumps(change.file.tags.get(key), ensure_ascii=False)
+            new = json.dumps(value, ensure_ascii=False)
+            click.echo(
+                f"{change.file.path.relative_to(folder)}  {key.upper()}  {old} → {new}"
+            )
 
 
 async def latest_streamrip_version(verify_ssl: bool = True) -> tuple[str, str | None]:

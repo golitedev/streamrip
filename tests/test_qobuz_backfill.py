@@ -120,6 +120,120 @@ async def test_backfill_rolls_back_published_files_and_rejects_incomplete_releas
     assert not list(folder.glob(".streamrip-backfill-*"))
 
 
+@pytest.mark.parametrize("byte_offset", [26, -1])
+def test_backfill_rejects_changed_flac_streaminfo_or_audio(
+    release, monkeypatch, byte_offset
+):
+    folder, paths, _ = release
+    _, files = backfill.read_backfill_folder(folder)
+    before = [path.read_bytes() for path in paths]
+    save = FLAC.save
+
+    def corrupt_staged_file(audio, *args, **kwargs):
+        save(audio, *args, **kwargs)
+        with open(audio.filename, "r+b") as staged:
+            offset = staged.seek(byte_offset, 0 if byte_offset >= 0 else 2)
+            byte = staged.read(1)
+            staged.seek(offset)
+            staged.write(bytes([byte[0] ^ 1]))
+
+    monkeypatch.setattr(FLAC, "save", corrupt_staged_file)
+    with pytest.raises(ValueError, match="Backfill verification failed"):
+        backfill.apply_backfill(
+            folder,
+            files,
+            [backfill.BackfillChange(files[0], {"releasedate": ["1977-02-04"]})],
+        )
+    assert [path.read_bytes() for path in paths] == before
+
+
+@pytest.mark.parametrize("recursive", [False, True])
+def test_sidecar_backfill_keeps_curated_tags_and_fills_archived_credits(
+    release, monkeypatch, recursive
+):
+    folder, paths, client = release
+    response = client.get_metadata.return_value
+    tracklist = response["tracks"]["items"]
+    for i, track in enumerate(tracklist, start=1):
+        track.update(
+            title=f"Track {i}",
+            track_number=1,
+            media_number=i,
+            streamable=False,
+            parental_warning=False,
+            performers="Eamon Murray, Bodhrán, Backing Vocals, Composer, Lyricist",
+        )
+    (folder / "qobuz-metadata.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "album": response,
+                "tracks": {"101": tracklist[0]},
+                "missing_track_ids": ["102"],
+            }
+        )
+    )
+    for path in paths:
+        tags = FLAC(path)
+        del tags["composer"]
+        tags["date"] = "1999-01-02"
+        tags["year"] = "1999"
+        tags.save()
+    audio = [backfill._audio_digest(path, FLAC(path)) for path in paths]
+    originals = [path.read_bytes() for path in paths]
+
+    def unexpected_network(*args, **kwargs):
+        raise AssertionError("Sidecar backfill must not start an API client.")
+
+    monkeypatch.setattr("streamrip.rip.cli.Main", unexpected_network)
+    command = ["--config-path", "tests/test_config.toml", "backfill"]
+    if recursive:
+        command += [
+            str(folder.parent),
+            "--recursive",
+            "--output-dir",
+            str(folder.parent / "plan"),
+        ]
+    else:
+        command += [str(folder)]
+    runner = CliRunner()
+    dry_run = runner.invoke(rip, [*command, "--from-sidecar"])
+    assert dry_run.exit_code == 0, dry_run.output
+    assert (
+        "Dedicated track metadata missing" in dry_run.output
+        or "missing_track_ids" in dry_run.output
+    )
+    assert [path.read_bytes() for path in paths] == originals
+    if recursive:
+        plan_path = folder.parent / "plan" / "backfill-plan.jsonl"
+        original_plan = plan_path.read_text()
+        plan = [json.loads(line) for line in original_plan.splitlines()]
+        assert plan[0]["schema_version"] == 3 and plan[1]["missing_track_ids"] == [
+            "102"
+        ]
+        change = plan[1]["changes"][paths[0].name]
+        change["before"]["date"] = ["1999-01-02"]
+        change["after"]["date"] = ["1977-02-04"]
+        plan_path.write_text("".join(json.dumps(row) + "\n" for row in plan))
+        blocked = runner.invoke(rip, [*command, "--apply"])
+        assert blocked.exit_code == 1
+        assert [path.read_bytes() for path in paths] == originals
+        plan_path.write_text(original_plan)
+    applied = runner.invoke(
+        rip, [*command, "--apply", *([] if recursive else ["--from-sidecar"])]
+    )
+    assert applied.exit_code == 0, applied.output
+    for path, digest in zip(paths, audio):
+        tags = FLAC(path)
+        assert tags["date"] == ["1999-01-02"] and tags["releasedate"] == ["1977"]
+        assert tags["albumartist"] == ["My Album Credit"] and "albumartists" not in tags
+        assert tags["lyrics"] == ["my embedded lyrics"] and tags["custom"] == ["my tag"]
+        assert tags["itunesadvisory"] == ["0"]
+        assert backfill._audio_digest(path, tags) == digest
+    assert FLAC(paths[0])["composer"] == ["Eamon Murray"]
+    assert "composer" not in FLAC(paths[1])
+
+
 def test_backfill_rename_previews_and_updates_the_album_index(release, monkeypatch):
     folder, paths, client = release
     root = folder.parent

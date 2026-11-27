@@ -105,6 +105,7 @@ FLAC_KEY.update(
             "label",
             "barcode",
             "albumcomposer",
+            "albumversion",
             "originaldate",
             "releasedate",
             "releasetype",
@@ -278,6 +279,8 @@ class Container(Enum):
             return composers
         if attr == "label":
             return meta.album.info.label
+        if attr == "albumversion":
+            return meta.album.version if meta.qobuz_track_id is not None else None
         if attr == "work":
             return meta.info.work
         if attr == "copyright":

@@ -174,6 +174,8 @@ class AlbumMetadata:
         albumartists = unique_names([*main, *featured])
 
         albumcomposer = contributor_name(safe_get(resp, "composer", "name"))
+        if albumcomposer and name_key(albumcomposer) == "various composers":
+            albumcomposer = None
         _label = resp.get("label")
         if isinstance(_label, dict):
             _label = _label.get("name")

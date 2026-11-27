@@ -237,6 +237,8 @@ stored in `QOBUZ_SOURCE_*` tags.
 
 Qobuz box sets use the standard album release type. `QOBUZ_RELEASE_TYPE` retains
 the source value, including `boxset`, on individual files.
+Qobuz edition names also appear in `ALBUMVERSION` when supplied. Music publisher
+credits use `PUBLISHER`, which can be omitted through the metadata exclude list.
 
 ### Backfill Qobuz album tags
 
@@ -284,9 +286,19 @@ records the results in `backfill-results.jsonl`. Rerun the apply command to resu
 and skip already completed albums. Use a new output directory to create another
 preview.
 
+Use `--from-sidecar` during a dry run (or for a single album) to fill empty
+FLAC tags from the local `qobuz-metadata.json` without logging in or contacting
+Qobuz. Existing tags are kept, including lyrics and curated dates and artist
+credits. The plan lists tracks missing a dedicated response. For those tracks,
+Streamrip can use embedded album data to fill empty tags but skips contributor
+credits. For a recursive run, use a separate output directory and apply the
+saved plan with the regular `--apply` command. Sidecar mode fills tags on
+existing FLAC files; album moves and booklet downloads use the regular mode.
+
 Streamrip stages and verifies the changed files before replacing them. It checks
-that their encoded audio is identical and preserves other tags, covers, and lyric
-sidecars. Rescan your music server after updating an album. Album resume warns
+that their encoded audio is identical and verifies FLAC metadata blocks other
+than Vorbis comments and padding. Other tags, covers, and lyric sidecars are
+preserved. Rescan your music server after updating an album. Album resume warns
 when reused and newly downloaded tracks have different release tags.
 
 ## Installation
