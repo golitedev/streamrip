@@ -327,6 +327,21 @@ Alternatively, for users of Homebrew, you can install streamrip through brew.
 brew install streamrip
 ```
 
+### Docker
+
+Pushes to `dev` build and publish the Linux AMD64 CLI image to GitHub Container
+Registry. The `dev` tag follows the branch. Use `sha-<full commit hash>` to pin a
+specific build.
+
+```bash
+docker pull ghcr.io/golitedev/streamrip:dev
+docker run --rm ghcr.io/golitedev/streamrip:dev --version
+```
+
+To upgrade an existing Docker install, pull the new tag and point your launcher
+at it. Keep mounting your config, downloads, and backfill directory the same way.
+If the GitHub package is private, sign in to GHCR with an account that can read it.
+
 ### Streamrip beta
 
 If you want to get access to the latest and greatest features without waiting for a new release, install

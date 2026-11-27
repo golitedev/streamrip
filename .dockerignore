@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!LICENSE
+!README.md
+!poetry.lock
+!pyproject.toml
+!streamrip/
+!streamrip/**
+**/__pycache__/
