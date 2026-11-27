@@ -14,9 +14,11 @@ from mutagen.flac import FLAC, Picture
 from mutagen.id3 import COMM, TXXX
 from mutagen.mp3 import MP3
 
+from streamrip.config import Config
 from streamrip.db import Downloads
 from streamrip.exceptions import NonStreamableError
 from streamrip.metadata import AlbumMetadata, backfill
+from streamrip.rip.backfill_batch import save_recursive_plan
 from streamrip.rip.cli import rip
 
 
@@ -388,6 +390,105 @@ def test_recursive_backfill_saves_preview_and_applies_unchanged_albums_offline(
     assert "changed since it was planned" in receipts[-1]["message"]
     result = runner.invoke(rip, [*command, "--apply"])
     assert "0 updated, 1 already applied" in result.output
+
+
+def test_recursive_backfill_limits_resume_and_rechecks_changed_albums(
+    release, monkeypatch
+):
+    folder, paths, client = release
+    root = folder.parent
+    first = folder.rename(root / "A")
+    for name in ("B", "C", "D"):
+        shutil.copytree(first, root / name)
+    main = MagicMock()
+    get_client = main.__aenter__.return_value.get_logged_in_client
+    get_client.return_value = client
+    monkeypatch.setattr("streamrip.rip.cli.Main", lambda _: main)
+    runner = CliRunner()
+    output = root / "report"
+    command = [
+        "--config-path",
+        "tests/test_config.toml",
+        "backfill",
+        str(root),
+        "--recursive",
+        "--output-dir",
+        str(output),
+    ]
+    plan_path = output / "backfill-plan.jsonl"
+    assert runner.invoke(rip, [*command, "--limit", "0"]).exit_code == 2
+    assert runner.invoke(rip, [*command, "--limit", "1", "--apply"]).exit_code == 2
+    result = runner.invoke(rip, [*command, "--limit", "1"])
+    assert result.exit_code == 0, result.output
+    assert "1 checked this run, 0 reused, 3 left" in result.output
+    assert not plan_path.exists()
+    assert client.get_metadata.await_count == 1
+    result = runner.invoke(rip, [*command, "--apply"])
+    assert result.exit_code == 1
+    assert "plan is incomplete" in result.output
+    result = runner.invoke(rip, [*command, "--metadata-json"])
+    assert result.exit_code == 1
+    assert "different library or planning settings" in result.output
+    assert get_client.await_count == 1
+
+    file = first / paths[0].name
+    audio = FLAC(file)
+    audio["releasedate"] = "1980"
+    audio.save()
+    result = runner.invoke(rip, [*command, "--limit", "2"])
+    assert result.exit_code == 0, result.output
+    assert "2 checked this run, 0 reused, 2 left" in result.output
+    assert not plan_path.exists()
+    assert client.get_metadata.await_count == 3
+    result = runner.invoke(rip, command)
+    assert result.exit_code == 0, result.output
+    assert client.get_metadata.await_count == 5
+    header, *rows = map(json.loads, plan_path.read_text().splitlines())
+    assert header["albums"] == 4
+    assert [row["folder"] for row in rows] == ["A", "B", "C", "D"]
+    assert rows[0]["changes"][file.name]["before"]["releasedate"] == ["1980"]
+    assert FLAC(file)["releasedate"] == ["1980"]
+
+
+async def test_recursive_backfill_resumes_after_cancellation_and_retries_catalog_errors(
+    release,
+):
+    folder, _, client = release
+    root = folder.parent
+    first = folder.rename(root / "A")
+    for name in ("B", "C"):
+        shutil.copytree(first, root / name)
+    album = client.get_metadata.return_value
+    client.get_metadata.side_effect = [
+        album,
+        asyncio.CancelledError(),
+        NonStreamableError("Catalog temporarily unavailable"),
+        album,
+        album,
+    ]
+    output = root / "report"
+    plan_path = output / "backfill-plan.jsonl"
+    config = Config("tests/test_config.toml")
+    run = dict(
+        album_artists=False, rename_folder=False, metadata_json=False, booklets=False
+    )
+    connect = AsyncMock(return_value=client)
+
+    with pytest.raises(asyncio.CancelledError):
+        await save_recursive_plan(root, output, config, connect, **run)
+    assert client.get_metadata.await_count == 2
+    assert not plan_path.exists()
+    await save_recursive_plan(root, output, config, connect, **run)
+    assert client.get_metadata.await_count == 4
+    assert not plan_path.exists()
+    await save_recursive_plan(root, output, config, connect, limit=1, **run)
+    assert client.get_metadata.await_count == 5
+    rows = list(map(json.loads, plan_path.read_text().splitlines()))[1:]
+    assert [(row["folder"], row["status"]) for row in rows] == [
+        ("A", "planned"),
+        ("B", "planned"),
+        ("C", "planned"),
+    ]
 
 
 def test_recursive_backfill_reuses_saved_sidecar_metadata_after_rename(

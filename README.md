@@ -265,14 +265,20 @@ the proposed files, and `--apply` saves them in the final album folder.
 For a library, use a dedicated directory to save the recursive dry run.
 
 ```bash
-rip backfill "/path/to/library" --recursive --output-dir "/path/to/backfill-run"
+rip backfill "/path/to/library" --recursive --output-dir "/path/to/backfill-run" --limit 100
 rip backfill "/path/to/library" --recursive --output-dir "/path/to/backfill-run" --apply
 ```
 
-Choose any optional tag, rename, sidecar, or booklet flags when creating the plan.
-The plan records the proposed changes and the files they were based on in
-`backfill-plan.jsonl`. Apply uses that file without logging in or fetching
-catalog metadata again. If requested, PDF downloads happen during apply using
+Repeat the dry-run command to process the next batch. Use the same library,
+output directory, and planning flags. You can change `--limit` or omit it to
+finish the scan in one run. Streamrip checkpoints each completed album in
+`backfill-progress.sqlite3` so it can resume after an interruption. It reuses
+records for unchanged albums, checks changed albums again, and retries catalog
+failures once on a later run. Failed checks and retries count toward the limit.
+
+When the scan is complete, Streamrip saves the proposed changes and the files
+they were based on in `backfill-plan.jsonl`. Apply uses that file without logging
+in or fetching catalog metadata again. If requested, PDF downloads happen using
 the saved public links. Apply skips albums whose files changed after planning and
 records the results in `backfill-results.jsonl`. Rerun the apply command to resume
 and skip already completed albums. Use a new output directory to create another

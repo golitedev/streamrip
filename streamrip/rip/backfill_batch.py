@@ -1,12 +1,13 @@
 """Save recursive Qobuz backfill plans and apply them without catalog requests."""
 
 import asyncio
+import hashlib
 import json
 import os
 import re
 import sqlite3
 from collections import Counter
-from contextlib import suppress
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -22,6 +23,7 @@ from ..metadata.backfill import (
     _BACKFILL_FIELDS,
     BackfillChange,
     apply_backfill,
+    backfill_audio_paths,
     check_rename_destination,
     find_album_folders,
     optional_file_version,
@@ -31,6 +33,7 @@ from ..metadata.backfill import (
 from ..metadata.qobuz_archive import FILENAME, public_metadata, write_archive
 
 PLAN_FILENAME = "backfill-plan.jsonl"
+PROGRESS_FILENAME = "backfill-progress.sqlite3"
 RESULTS_FILENAME = "backfill-results.jsonl"
 _ALBUM_ERRORS = (OSError, RuntimeError, ValueError, MutagenError, sqlite3.Error)
 _CATALOG_ERRORS = (NonStreamableError, aiohttp.ClientError, asyncio.TimeoutError)
@@ -95,7 +98,6 @@ async def _plan_album(
             library_root=root,
         )
         if rendered != folder:
-            await asyncio.to_thread(check_rename_destination, folder, rendered)
             target = str(rendered.relative_to(root))
 
     archive = plan.metadata_to_save
@@ -127,90 +129,221 @@ async def _plan_album(
     }
 
 
-async def save_recursive_plan(
-    root: Path,
-    output: Path,
-    config,
-    client,
-    *,
-    album_artists,
-    rename_folder,
-    metadata_json,
-    booklets,
-):
-    path = output / PLAN_FILENAME
+def _planning_signature(folder: Path, *, metadata_json: bool, booklets: bool):
+    try:
+        paths = backfill_audio_paths(folder)
+        if metadata_json and os.path.lexists(folder / FILENAME):
+            paths.append(folder / FILENAME)
+        if booklets:
+            paths.extend(sorted(folder.glob("booklet*.pdf")))
+        versions = []
+        for path in paths:
+            info = path.lstat()
+            versions.append(
+                (
+                    str(path.relative_to(folder)),
+                    info.st_dev,
+                    info.st_ino,
+                    info.st_mode,
+                    info.st_size,
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                )
+            )
+        return hashlib.sha256(json.dumps(versions).encode()).hexdigest()
+    except OSError:
+        # A folder that could not be fingerprinted must be checked again.
+        return None
+
+
+def _initialize_progress(db, path: Path, settings: dict):
+    # Keep the writer lock across commits. A second planner must not share this run.
+    db.execute("PRAGMA locking_mode = EXCLUSIVE")
+    db.execute("BEGIN EXCLUSIVE")
     if os.path.lexists(path):
         raise ValueError(f"Backfill plan already exists: {path}")
-    folders = await asyncio.to_thread(find_album_folders, root)
-    if output != root and output.is_relative_to(root):
-        folders = [folder for folder in folders if not folder.is_relative_to(output)]
-    output.mkdir(parents=True, exist_ok=True)
+    db.execute("CREATE TABLE IF NOT EXISTS run (settings TEXT NOT NULL)")
+    previous = db.execute("SELECT settings FROM run").fetchone()
+    if previous is None:
+        db.execute("INSERT INTO run VALUES (?)", (json.dumps(settings),))
+    elif json.loads(previous[0]) != settings:
+        raise ValueError(
+            "Saved backfill progress uses a different library or planning settings. "
+            "Use the original settings or a new --output-dir."
+        )
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS albums (
+            folder TEXT PRIMARY KEY, signature TEXT, attempts INTEGER NOT NULL,
+            status TEXT NOT NULL, record TEXT NOT NULL
+        )
+        """
+    )
+    db.commit()
+
+
+def _check_planned_rename(
+    folder, destination, output, album_folders, destinations, destination_parents
+):
+    check_rename_destination(folder, destination)
+    if output.is_relative_to(folder):
+        raise ValueError("Album move would also move the plan directory")
+    if album_folders.intersection(destination.parents):
+        raise ValueError(
+            f"Rename would place the release inside another album folder: {destination}"
+        )
+    if (
+        destination in destinations
+        or destination in destination_parents
+        or destinations.intersection(destination.parents)
+    ):
+        raise ValueError(f"Album rename destinations overlap at {destination}")
+    destinations.add(destination)
+    destination_parents.update(destination.parents)
+
+
+def _publish_plan(db, path: Path, root: Path, folders: list[Path]):
     counts = Counter()
     album_folders = set(folders) - {root}
     destinations: set[Path] = set()
     destination_parents: set[Path] = set()
-    with TemporaryDirectory(dir=output, prefix=".streamrip-plan-") as staging:
+    with TemporaryDirectory(dir=path.parent, prefix=".streamrip-plan-") as staging:
         staged = Path(staging) / PLAN_FILENAME
         with staged.open("w", encoding="utf-8") as stream:
             _write_line(
                 stream, {"schema_version": 1, "root": str(root), "albums": len(folders)}
             )
-            with click.progressbar(folders, label="Planning albums") as progress:
-                for folder in progress:
+            for folder in folders:
+                relative = str(folder.relative_to(root))
+                saved = db.execute(
+                    "SELECT record FROM albums WHERE folder = ?", (relative,)
+                ).fetchone()
+                record = json.loads(saved[0])
+                if target := record.get("rename_to"):
                     try:
-                        record = await _plan_album(
-                            client,
+                        _check_planned_rename(
                             folder,
-                            root,
-                            config,
-                            album_artists=album_artists,
-                            rename_folder=rename_folder,
-                            metadata_json=metadata_json,
-                            booklets=booklets,
+                            root / target,
+                            path.parent,
+                            album_folders,
+                            destinations,
+                            destination_parents,
                         )
-                        target = record["rename_to"]
-                        if target is not None:
-                            destination = root / target
-                            if output.is_relative_to(folder):
-                                raise ValueError(
-                                    "Album move would also move the plan directory"
-                                )
-                            if album_folders.intersection(destination.parents):
-                                raise ValueError(
-                                    f"Rename would place the release inside another album folder: {target}"
-                                )
-                            if (
-                                destination in destinations
-                                or destination in destination_parents
-                                or destinations.intersection(destination.parents)
-                            ):
-                                raise ValueError(
-                                    f"Album rename destinations overlap at {target}"
-                                )
-                            destinations.add(destination)
-                            destination_parents.update(destination.parents)
-                    except _CATALOG_ERRORS as error:
-                        record = {"status": "failed", "message": str(error)}
-                    except _RECORD_ERRORS as error:
+                    except (OSError, ValueError) as error:
                         record = {"status": "skipped", "message": str(error)}
-                    _write_line(
-                        stream, {"folder": str(folder.relative_to(root)), **record}
-                    )
-                    counts[record["status"]] += 1
-        # Publish a complete plan and preserve any plan created concurrently.
-        with path.open("x"):
-            pass
-        try:
-            staged.replace(path)
-        except OSError:
-            with suppress(OSError):
-                path.unlink()
-            raise
+                _write_line(stream, {"folder": relative, **record})
+                counts[record["status"]] += 1
+            os.fsync(stream.fileno())
+        if os.path.lexists(path):
+            raise ValueError(f"Backfill plan already exists: {path}")
+        staged.replace(path)
     click.echo(
         f"Plan: {counts['planned']} to update, {counts['unchanged']} unchanged, "
         f"{counts['skipped']} skipped, {counts['failed']} failed."
     )
     click.echo(f"Saved {path}")
+
+
+async def save_recursive_plan(
+    root: Path,
+    output: Path,
+    config,
+    get_client,
+    *,
+    album_artists,
+    rename_folder,
+    metadata_json,
+    booklets,
+    limit: int | None = None,
+):
+    path = output / PLAN_FILENAME
+    if os.path.lexists(path):
+        raise ValueError(f"Backfill plan already exists: {path}")
+    options = dict(
+        album_artists=album_artists,
+        rename_folder=rename_folder,
+        metadata_json=metadata_json,
+        booklets=booklets,
+    )
+    settings = {"schema_version": 1, "root": str(root), **options}
+    if rename_folder:
+        filepaths = config.session.filepaths
+        settings.update(
+            folder_format=filepaths.folder_format,
+            restrict_characters=filepaths.restrict_characters,
+        )
+    output.mkdir(parents=True, exist_ok=True)
+    checkpoint = output / PROGRESS_FILENAME
+    with closing(sqlite3.connect(checkpoint, timeout=0)) as db:
+        _initialize_progress(db, path, settings)
+        folders = await asyncio.to_thread(find_album_folders, root)
+        if output != root and output.is_relative_to(root):
+            folders = [
+                folder for folder in folders if not folder.is_relative_to(output)
+            ]
+        client = None
+        processed = reused = remaining = 0
+        with click.progressbar(folders, label="Checking albums") as progress:
+            for folder in progress:
+                relative = str(folder.relative_to(root))
+                saved = db.execute(
+                    "SELECT signature, attempts, status FROM albums WHERE folder = ?",
+                    (relative,),
+                ).fetchone()
+                at_limit = limit is not None and processed >= limit
+                if saved is None and at_limit:
+                    remaining += 1
+                    continue
+                signature = await asyncio.to_thread(
+                    _planning_signature,
+                    folder,
+                    metadata_json=metadata_json,
+                    booklets=booklets,
+                )
+                attempts = 0
+                if (
+                    saved is not None
+                    and signature is not None
+                    and saved[0] == signature
+                ):
+                    attempts = saved[1]
+                    if saved[2] != "failed" or attempts >= 2:
+                        reused += 1
+                        continue
+                if at_limit:
+                    remaining += 1
+                    continue
+                if client is None:
+                    client = await get_client()
+                try:
+                    record = await _plan_album(client, folder, root, config, **options)
+                except _CATALOG_ERRORS as error:
+                    record = {"status": "failed", "message": str(error)}
+                    if attempts == 0:
+                        remaining += 1
+                except _RECORD_ERRORS as error:
+                    record = {"status": "skipped", "message": str(error)}
+                db.execute(
+                    "INSERT OR REPLACE INTO albums VALUES (?, ?, ?, ?, ?)",
+                    (
+                        relative,
+                        signature,
+                        attempts + 1,
+                        record["status"],
+                        json.dumps(record),
+                    ),
+                )
+                db.commit()
+                processed += 1
+
+        if remaining:
+            click.echo(
+                f"{processed} checked this run, {reused} reused, "
+                f"{remaining} left to check or retry."
+            )
+            click.echo(f"Progress saved in {checkpoint}. Rerun to continue.")
+            return
+        _publish_plan(db, path, root, folders)
 
 
 def _read_results(stream) -> dict:
@@ -327,6 +460,8 @@ async def _apply_album(root, config, row, checkpoint, log):
 
 async def apply_recursive_plan(root: Path, output: Path, config):
     path = output / PLAN_FILENAME
+    if not path.exists() and (output / PROGRESS_FILENAME).exists():
+        raise ValueError("Backfill plan is incomplete. Rerun the dry run to continue.")
     results_path = output / RESULTS_FILENAME
     counts = Counter()
     with path.open(encoding="utf-8") as stream:

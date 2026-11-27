@@ -507,6 +507,11 @@ async def id(ctx, source, media_type, id):
 )
 @click.option("--recursive", is_flag=True, help="Plan or apply backfill for a library.")
 @click.option(
+    "--limit",
+    type=click.IntRange(min=1),
+    help="Check at most this many albums per recursive dry run.",
+)
+@click.option(
     "--output-dir",
     type=click.Path(file_okay=False, path_type=Path),
     help="Store or read the recursive backfill plan and results here.",
@@ -522,6 +527,7 @@ async def backfill(
     metadata_json,
     booklets,
     recursive,
+    limit,
     output_dir,
 ):
     """Refresh Qobuz tags for an album or a library of FLAC and MP3 albums."""
@@ -530,6 +536,8 @@ async def backfill(
         raise click.ClickException("Streamrip configuration could not be loaded")
     if recursive != (output_dir is not None):
         raise click.UsageError("--recursive and --output-dir must be used together.")
+    if limit is not None and (not recursive or apply):
+        raise click.UsageError("--limit is only for recursive dry runs.")
     folder = await asyncio.to_thread(folder.resolve)
     try:
         if recursive:
@@ -545,16 +553,16 @@ async def backfill(
                 config.session.database.failed_downloads_enabled = False
                 with config as cfg:
                     async with Main(cfg) as main:
-                        client = await main.get_logged_in_client("qobuz")
                         await save_recursive_plan(
                             folder,
                             output_dir,
                             config,
-                            client,
+                            lambda: main.get_logged_in_client("qobuz"),
                             album_artists=album_artists,
                             rename_folder=rename_folder,
                             metadata_json=metadata_json,
                             booklets=booklets,
+                            limit=limit,
                         )
             return
         album_id, files = await asyncio.to_thread(read_backfill_folder, folder)

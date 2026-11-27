@@ -104,13 +104,19 @@ class BackfillPlan:
     metadata_to_save: QobuzMetadataArchive | None = None
 
 
+def backfill_audio_paths(folder: Path) -> list[Path]:
+    return sorted(
+        path
+        for path in folder.rglob("*")
+        if path.suffix.lower() in _AUDIO_SUFFIXES and not path.is_dir()
+    )
+
+
 def read_backfill_folder(folder: Path) -> tuple[str, list[_AlbumFile]]:
     files = []
     album_id = None
     seen = set()
-    for path in sorted(folder.rglob("*")):
-        if path.is_dir() or path.suffix.lower() not in _AUDIO_SUFFIXES:
-            continue
+    for path in backfill_audio_paths(folder):
         if path.suffix.lower() not in {".flac", ".mp3"}:
             raise ValueError(f"Backfill supports FLAC and MP3: {path}")
         version = _file_version(path)
