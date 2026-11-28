@@ -679,6 +679,12 @@ def contributor_credits(
                 logger.debug("Ambiguous Qobuz artist credit: %s", segment)
                 continue
             for tag in ROLE_TAGS.get(key, ()):
+                if tag == "publisher" and "|".join(map(name_key, name.split("|"))) in {
+                    "copyright control",
+                    "copyright control|copyright control",
+                    "unknown publisher",
+                }:
+                    continue
                 credits.setdefault(tag, []).append(name)
             if key in PERFORMER_ROLES:
                 value = (

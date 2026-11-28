@@ -291,6 +291,16 @@ def test_versions(title, version, expected):
         ("Jane, Producer, UnrecognizedRole", {"producer": ["Jane"]}),
         ("Jane, Main Artist, Engineer", {"engineer": ["Jane"]}),
         ("Jane, MusicPublisher", {"publisher": ["Jane"]}),
+        ("Copyright Control, MusicPublisher", {}),
+        ("Copyright Control|  COPYRIGHT   CONTROL, MusicPublisher", {}),
+        ("UNKNOWN PUBLISHER, MusicPublisher", {}),
+        (
+            "UNKNOWN PUBLISHER, MusicPublisher, Producer - Copyright Control Music, MusicPublisher",
+            {
+                "producer": ["UNKNOWN PUBLISHER"],
+                "publisher": ["Copyright Control Music"],
+            },
+        ),
         (
             "Eamon Murray, Bodhrán, Backing Vocals, Composer, Lyricist - Brian Finnegan, Tin Whistle",
             {
@@ -498,6 +508,8 @@ def test_verified_extended_credits_are_written_to_flac(tmp_path):
         "Alla Rakha, Tabla - DJ Boy Wonder, Scratches - Domenico Oliva, Librettist - "
         "Bob Beldon, Re-Issue Producer - Joe Black, CompilationProducer - "
         "Bob Ludwig, Digital Masterer - Richard Bock, Produced & Engineered by - "
+        "Copyright Control, MusicPublisher - Example Music, MusicPublisher - "
+        "UNKNOWN PUBLISHER, MusicPublisher - "
         "Unknown, Producer - N/A, Lyricist"
     )
     path = tmp_path / "credits.flac"
@@ -514,6 +526,7 @@ def test_verified_extended_credits_are_written_to_flac(tmp_path):
     ]
     assert tags["librettist"] == ["Domenico Oliva"]
     assert tags["producer"] == ["Bob Beldon", "Joe Black", "Richard Bock"]
+    assert tags["publisher"] == ["Example Music"]
     assert tags["reissueproducer"] == ["Bob Beldon"]
     assert tags["compilationproducer"] == ["Joe Black"]
     assert tags["engineer"] == ["Bob Ludwig", "Richard Bock"]

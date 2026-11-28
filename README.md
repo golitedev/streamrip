@@ -239,6 +239,8 @@ Qobuz box sets use the standard album release type. `QOBUZ_RELEASE_TYPE` retains
 the source value, including `boxset`, on individual files.
 Qobuz edition names also appear in `ALBUMVERSION` when supplied. Music publisher
 credits use `PUBLISHER`, which can be omitted through the metadata exclude list.
+Publisher placeholders such as `Copyright Control` and `Unknown Publisher` are
+omitted from tags. The raw credits remain in the Qobuz metadata sidecar.
 
 ### Backfill Qobuz album tags
 
